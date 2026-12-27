@@ -2,19 +2,19 @@
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-green.svg)](LICENSE)
 
-Clean-room, `@[nogc]` graphics and compute API written in **H**, with a proof-carrying shader IR (`Corbel IR`), a linear capability-scoped command tape (`CRBL`), a deterministic software rasterizer (`corbel-sw`), and a direct Linux `amdgpu` RDNA 3 (`gfx1100`) render-node backend (`corbel-amdgpu`).
+Graphics and compute API written in `@[nogc]` **H**. Includes a fixed-size command tape (`CRBL`), a checked shader bytecode (`Corbel IR`), a software rasterizer (`corbel-sw`), and a Linux `amdgpu` RDNA 3 (`gfx1100`) backend (`corbel-amdgpu`).
 
-Corbel has zero link-time dependency on `libvulkan`, `libGL`, `libdrm`, `glslc`, or Mesa. On Linux it opens `/dev/dri/renderD128` as an ordinary unprivileged DRM client descriptor without modifying installed graphics drivers or Vulkan ICD configuration.
+Corbel does not link against `libvulkan`, `libGL`, `libdrm`, `glslc`, or Mesa. On Linux it opens `/dev/dri/renderD128` directly as a regular unprivileged DRM client and leaves installed drivers and Vulkan ICD configs alone.
 
-## Design Highlights
+## Overview
 
-- **Linear command tape (`CRBL`):** Fixed-size `@[repr(C)]` command records verified in one linear pass before execution, carrying a BLAKE3 integrity prefix.
-- **Generation-checked flat slot addressing:** Resources are referenced by `(slot_id, generation)` and byte-bounded slices instead of descriptor pools or global mutable state.
-- **Order-preserving pass list:** Explicit read/write declarations per pass with deterministic hazard ordering and budget caps.
-- **Proof-carrying `Corbel IR`:** Single-pass `@[nogc]` verifier enforcing type checks, register bounds, finite loop-fuel limits, slice-bounded loads/stores, and BLAKE3 digest pinning.
-- **Clean-room backends:** Deterministic pure-H software rasterizer and compute executor (`corbel-sw`), plus direct Linux `amdgpu` UAPI/PM4/RDNA 3 wave32 emitter (`corbel-amdgpu`).
+- **Command tape (`CRBL`):** Fixed-size `@[repr(C)]` commands checked in one linear pass before running, sealed with a 32-byte BLAKE3-256 digest.
+- **Handles:** Buffers, textures, and pipelines use `(slot, generation)` handles and `(offset, len)` byte bounds instead of descriptor pools or global state.
+- **Pass list:** Each pass lists the slots it reads and writes so RAW/WAR/WAW sync points and draw, dispatch, and VRAM limits can be checked in order.
+- **Shader bytecode (`Corbel IR`):** Checked in one pass for types, register bounds, balanced loops, finite step limits, and a 32-byte BLAKE3-256 digest.
+- **Backends:** `corbel-sw` renders on the CPU with Pineda edge functions, a z-buffer, and Cook-Torrance shading (no `libm`). `corbel-amdgpu` talks to `amdgpu_drm.h` ioctls, builds allowlisted GFX11 PM4 Type-3 packets, and encodes wave32 `gfx1100` instructions.
 
-See [DESIGN.md](DESIGN.md) for the clean-room and prior-art documentation of every non-trivial algorithm.
+See [DESIGN.md](DESIGN.md) for the prior-art notes behind each subsystem.
 
 ## Build & Test
 
@@ -25,6 +25,8 @@ make test
 make probe-amdgpu
 ```
 
+`make probe-amdgpu` is read-only by default. Pass `--submit` to test a PM4 `NOP` + `COPY_DATA` write into a fresh GTT buffer.
+
 ## License
 
-Licensed under the BSD 3-Clause License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+BSD 3-Clause. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
