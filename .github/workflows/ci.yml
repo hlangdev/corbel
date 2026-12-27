@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install H toolchain
+        run: |
+          curl -fsSL https://h-lang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run unit tests
+        run: make test
+      - name: Build read-only amdgpu probe
+        run: hlc --backend c -O2 --no-gc -I src tools/amdgpu_probe.hln -o build/corbel-amdgpu-probe

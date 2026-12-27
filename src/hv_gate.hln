@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Runtime frame-budget checks aligned with tools/corbel_guest_gate.hlv (HVGM v1).
+
+import "abi" as abi
+import "pass_list" as pass_list
+
+const hv_max_draws: U32 = 4096
+const hv_max_dispatches: U32 = 256
+const hv_max_vram_mib: U64 = 16384
+
+@[nogc]
+def check_frame_budget(draws: U32, dispatches: U32, vram_mib: U64) -> I32
+  if draws > hv_max_draws || dispatches > hv_max_dispatches || vram_mib > hv_max_vram_mib
+    return abi.corbel_err_budget
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def default_pass_budget() -> pass_list.PassBudget
+  pass_list.PassBudget.new(hv_max_draws, hv_max_dispatches, hv_max_vram_mib * 1024 * 1024)
+end

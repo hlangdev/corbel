@@ -312,3 +312,83 @@ def submit_ib_and_wait(
   end
   res
 end
+
+# Builds an allowlisted GFX11 PM4 compute dispatch IB targeting a lowered
+# wave32 Corbel IR shader and kernarg descriptor BO (buf0..buf3 + params).
+@[nogc]
+def build_corbel_compute_ib(
+  ib_words: Ptr[U32],
+  cap_dw: U32,
+  pgm_va: U64,
+  kernarg_va: U64,
+  wg_x: U32,
+  wg_y: U32,
+  wg_z: U32,
+  grid_x: U32,
+  grid_y: U32,
+  grid_z: U32,
+  vgpr_count: U32,
+  sgpr_count: U32,
+  out_len_dw: Ptr[U32]
+) -> I32
+  if (pgm_va & 255) != 0 || (kernarg_va & 7) != 0
+    return abi.corbel_err_invalid_arg
+  end
+  if wg_x == 0 || wg_y == 0 || wg_z == 0 || grid_x == 0 || grid_y == 0 || grid_z == 0
+    return abi.corbel_err_invalid_arg
+  end
+  b = pm4.Pm4Builder.new(ib_words, cap_dw, 0)
+  vgprs_gran = (vgpr_count + 7) / 8
+  if vgprs_gran > 0
+    vgprs_gran -= 1
+  end
+  sgprs_gran = (sgpr_count + 7) / 8
+  if sgprs_gran > 0
+    sgprs_gran -= 1
+  end
+  rsrc1: U32 = (vgprs_gran & 0x3F) | ((sgprs_gran & 0xF) << 6)
+  rsrc2: U32 = (2 << 1) | (1 << 7) # USER_SGPR=2 (s[0:1] kernarg ptr), TGID_X_EN
+  rsrc3: U32 = 0
+
+  if b.emit_set_sh_reg_1(pm4.r_00b830_compute_pgm_lo, ((pgm_va >> 8) & 0xFFFFFFFF).to_u32) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b834_compute_pgm_hi, (pgm_va >> 40).to_u32) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b848_compute_pgm_rsrc1, rsrc1) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b84c_compute_pgm_rsrc2, rsrc2) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b8a0_compute_pgm_rsrc3, rsrc3) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b81c_compute_num_thread_x, wg_x) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b820_compute_num_thread_y, wg_y) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b824_compute_num_thread_z, wg_z) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b900_compute_user_data_0, (kernarg_va & 0xFFFFFFFF).to_u32) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_set_sh_reg_1(pm4.r_00b900_compute_user_data_0 + 4, (kernarg_va >> 32).to_u32) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.emit_dispatch_direct(grid_x, grid_y, grid_z) != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if b.pad_to_8dw() != abi.corbel_ok
+    return abi.corbel_err_full
+  end
+  if pm4.verify_pm4_ib(ib_words, b.len_dw) != abi.corbel_ok
+    return abi.corbel_err_bad_opcode
+  end
+  out_len_dw[0] = b.len_dw
+  abi.corbel_ok
+end

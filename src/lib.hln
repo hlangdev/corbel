@@ -8,6 +8,7 @@ import "abi" as abi
 import "pass_list" as pass_list
 import "ir" as ir
 import "ir_verify" as ir_verify
+import "hv_gate" as hv_gate
 
 @[nogc]
 def corbel_version_packed() -> U32

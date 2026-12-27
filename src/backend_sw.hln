@@ -240,6 +240,7 @@ struct SwTexture2D
   data: Ptr[U8]
   byte_len: Usize
   filter: U8
+  wrap: U8
 
   @[nogc]
   def fetch_clamped(ix: I32, iy: I32) -> SwVec4
@@ -270,8 +271,15 @@ struct SwTexture2D
     if !abi.ptr_is_nonnull[U8](@data) || @width == 0 || @height == 0
       return SwVec4.new(1.0, 1.0, 1.0, 1.0)
     end
-    cu = f32_clamp(u, 0.0, 1.0)
-    cv = f32_clamp(v, 0.0, 1.0)
+    cu = u
+    cv = v
+    if @wrap != 0
+      cu = f32_fract(u)
+      cv = f32_fract(v)
+    else
+      cu = f32_clamp(u, 0.0, 1.0)
+      cv = f32_clamp(v, 0.0, 1.0)
+    end
     if @filter == abi.corbel_sample_nearest
       ix = (cu * (@width.to_f32 - 1.0) + 0.5).to_i32
       iy = (cv * (@height.to_f32 - 1.0) + 0.5).to_i32
@@ -897,7 +905,7 @@ def execute_corbel_tape_sw(tape: Slice[U8], dev: Ptr[SwDevice], out_report: Ptr[
       tmp_tex = SwTexture2D.zero()
       if (cmd.flags & 1) != 0
         ts = dev.tex_surfs[cmd.arg4.to_usize]
-        tmp_tex = SwTexture2D.new(ts.width, ts.height, ts.pixels, ts.pixel_bytes, abi.corbel_sample_bilinear)
+        tmp_tex = SwTexture2D.new(ts.width, ts.height, ts.pixels, ts.pixel_bytes, abi.corbel_sample_bilinear, 0)
         tex_ptr = &tmp_tex
       end
       surf = &dev.tex_surfs[active_color_slot.to_usize]
@@ -913,9 +921,17 @@ def execute_corbel_tape_sw(tape: Slice[U8], dev: Ptr[SwDevice], out_report: Ptr[
     elsif cmd.opcode == abi.corbel_cmd_dispatch
       cs = dev.pipe_cs[active_pipe_slot.to_usize]
       env = SwExecEnv.zero()
-      if cmd.aux16 > 0
+      bcount = cmd.aux16.to_usize
+      if bcount > 4
+        bcount = 4
+      end
+      if bcount > 0
         bslot = cmd.arg3.to_usize
         env.bufs[0] = SwBufBinding.new(dev.buf_ptrs[bslot], dev.table.bufs[bslot].byte_len.to_usize)
+      end
+      if bcount > 1 && cmd.arg5 < abi.max_resource_slots()
+        s1 = cmd.arg5.to_usize
+        env.bufs[1] = SwBufBinding.new(dev.buf_ptrs[s1], dev.table.bufs[s1].byte_len.to_usize)
       end
       erc = dispatch_compute_sw(cs, &env, cmd.arg0, cmd.arg1, cmd.arg2)
       if erc != abi.corbel_ok
