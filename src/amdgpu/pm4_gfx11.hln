@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# GFX11 (RDNA 3 / gfx1100) PM4 Type-3 packet builder with an explicit opcode
+# and register allowlist checked prior to DRM_IOCTL_AMDGPU_CS submission.
+
+import "abi" as abi
+
+const pkt3_type3: U32 = 3
+
+const pkt3_nop: U32 = 0x10
+const pkt3_dispatch_direct: U32 = 0x15
+const pkt3_draw_index_2: U32 = 0x27
+const pkt3_copy_data: U32 = 0x40
+const pkt3_event_write: U32 = 0x46
+const pkt3_acquire_mem: U32 = 0x58
+const pkt3_set_context_reg: U32 = 0x69
+const pkt3_set_sh_reg: U32 = 0x76
+
+const sh_reg_base: U32 = 0x00002C00
+const context_reg_base: U32 = 0x0000A000
+
+# GFX11 compute SH register byte offsets divided by 4 relative to SH_REG_BASE.
+const r_00b81c_compute_num_thread_x: U32 = 0x00B81C
+const r_00b820_compute_num_thread_y: U32 = 0x00B820
+const r_00b824_compute_num_thread_z: U32 = 0x00B824
+const r_00b830_compute_pgm_lo: U32 = 0x00B830
+const r_00b834_compute_pgm_hi: U32 = 0x00B834
+const r_00b848_compute_pgm_rsrc1: U32 = 0x00B848
+const r_00b84c_compute_pgm_rsrc2: U32 = 0x00B84C
+const r_00b8a0_compute_pgm_rsrc3: U32 = 0x00B8A0
+const r_00b900_compute_user_data_0: U32 = 0x00B900
+
+const copy_data_src_imm: U32 = 5
+const copy_data_dst_tc_l2: U32 = 5
+const copy_data_count_sel_32: U32 = 0
+const copy_data_wr_confirm: U32 = 1 << 20
+
+@[nogc]
+def pkt3_header(op: U32, body_dwords: U32, shader_type: U32) -> U32
+  count = body_dwords - 1
+  (pkt3_type3 << 30) | ((count & 0x3FFF) << 16) | ((op & 0xFF) << 8) | ((shader_type & 1) << 1)
+end
+
+@[nogc]
+def opcode_is_allowed(op: U32) -> Bool
+  op == pkt3_nop || op == pkt3_dispatch_direct || op == pkt3_draw_index_2 || op == pkt3_copy_data || op == pkt3_event_write || op == pkt3_acquire_mem || op == pkt3_set_context_reg || op == pkt3_set_sh_reg
+end
+
+@[nogc]
+def sh_reg_is_allowed(reg_abs: U32) -> Bool
+  (reg_abs >= r_00b81c_compute_num_thread_x && reg_abs <= r_00b824_compute_num_thread_z) || reg_abs == r_00b830_compute_pgm_lo || reg_abs == r_00b834_compute_pgm_hi || reg_abs == r_00b848_compute_pgm_rsrc1 || reg_abs == r_00b84c_compute_pgm_rsrc2 || reg_abs == r_00b8a0_compute_pgm_rsrc3 || (reg_abs >= r_00b900_compute_user_data_0 && reg_abs <= r_00b900_compute_user_data_0 + 60)
+end
+
+struct Pm4Builder
+  words: Ptr[U32]
+  cap_dw: U32
+  len_dw: U32
+
+  @[nogc]
+  mut def emit(w: U32) -> I32
+    if @len_dw >= @cap_dw
+      return abi.corbel_err_full
+    end
+    @words[@len_dw.to_usize] = w
+    @len_dw += 1
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def emit_nop(count_body: U32) -> I32
+    if count_body == 0 || @len_dw + 1 + count_body > @cap_dw
+      return abi.corbel_err_full
+    end
+    self.emit(pkt3_header(pkt3_nop, count_body, 1))
+    i: U32 = 0
+    while i < count_body
+      self.emit(0)
+      i += 1
+    end
+    abi.corbel_ok
+  end
+
+  # Writes a 32-bit immediate value directly to GPU-visible memory (TC_L2/MEM).
+  @[nogc]
+  mut def emit_copy_data_imm32(dst_va: U64, value: U32) -> I32
+    if (dst_va & 3) != 0 || @len_dw + 6 > @cap_dw
+      return abi.corbel_err_invalid_arg
+    end
+    ctrl = copy_data_src_imm | (copy_data_dst_tc_l2 << 8) | (copy_data_count_sel_32 << 16) | copy_data_wr_confirm
+    self.emit(pkt3_header(pkt3_copy_data, 5, 1))
+    self.emit(ctrl)
+    self.emit(value)
+    self.emit(0)
+    self.emit((dst_va & 0xFFFFFFFF).to_u32)
+    self.emit((dst_va >> 32).to_u32)
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def emit_set_sh_reg_1(reg_abs: U32, value: U32) -> I32
+    if !sh_reg_is_allowed(reg_abs) || (reg_abs & 3) != 0
+      return abi.corbel_err_invalid_arg
+    end
+    if @len_dw + 3 > @cap_dw
+      return abi.corbel_err_full
+    end
+    reg_off = (reg_abs >> 2) - sh_reg_base
+    self.emit(pkt3_header(pkt3_set_sh_reg, 2, 1))
+    self.emit(reg_off)
+    self.emit(value)
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def emit_dispatch_direct(gx: U32, gy: U32, gz: U32) -> I32
+    if gx == 0 || gy == 0 || gz == 0 || @len_dw + 5 > @cap_dw
+      return abi.corbel_err_invalid_arg
+    end
+    self.emit(pkt3_header(pkt3_dispatch_direct, 4, 1))
+    self.emit(gx)
+    self.emit(gy)
+    self.emit(gz)
+    self.emit(1) # COMPUTE_DISPATCH_INITIATOR: COMPUTE_SHADER_EN
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def pad_to_8dw() -> I32
+    while (@len_dw & 7) != 0
+      rc = self.emit(0xFFFF1000) # 1-dword Type-3 NOP header (magic filler).
+      if rc != 0
+        return rc
+      end
+    end
+    abi.corbel_ok
+  end
+end
+
+# Verifies every packet in an IB adheres to the allowlist and stays in bounds.
+@[nogc]
+def verify_pm4_ib(words: Ptr[U32], len_dw: U32) -> I32
+  if !abi.ptr_is_nonnull[U32](words) || len_dw == 0
+    return abi.corbel_err_invalid_arg
+  end
+  idx: U32 = 0
+  while idx < len_dw
+    hdr = words[idx.to_usize]
+    if hdr == 0xFFFF1000
+      idx += 1
+    else
+      pkt_type = (hdr >> 30) & 3
+      if pkt_type != pkt3_type3
+        return abi.corbel_err_bad_opcode
+      end
+      op = (hdr >> 8) & 0xFF
+      if !opcode_is_allowed(op)
+        return abi.corbel_err_bad_opcode
+      end
+      count = ((hdr >> 16) & 0x3FFF) + 1
+      if idx + 1 + count > len_dw
+        return abi.corbel_err_bounds
+      end
+      if op == pkt3_set_sh_reg
+        if count < 2
+          return abi.corbel_err_bounds
+        end
+        reg_off = words[idx.to_usize + 1]
+        reg_abs = (reg_off + sh_reg_base) << 2
+        k: U32 = 0
+        while k + 1 < count
+          if !sh_reg_is_allowed(reg_abs + k * 4)
+            return abi.corbel_err_bad_opcode
+          end
+          k += 1
+        end
+      end
+      idx += 1 + count
+    end
+  end
+  abi.corbel_ok
+end

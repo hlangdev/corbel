@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "abi" as abi
+import "ir" as ir
+import "amdgpu/pm4_gfx11" as pm4
+import "amdgpu/isa_rdna3" as isa
+
+def test_rdna3_encodings_match_llvm_mc() -> Void
+  # Encodings checked against llvm-mc-19 -triple=amdgcn-amd-amdhsa -mcpu=gfx1100.
+  t.assert(isa.enc_s_endpgm() == 0xBFB00000, "s_endpgm")
+  t.assert(isa.enc_s_nop(0) == 0xBF800000, "s_nop 0")
+  t.assert(isa.enc_s_waitcnt_lgkm0() == 0xBF89FC07, "s_waitcnt lgkmcnt(0)")
+  t.assert(isa.enc_s_waitcnt_vm0() == 0xBF8903F7, "s_waitcnt vmcnt(0)")
+  t.assert(isa.enc_s_sendmsg_dealloc_vgprs() == 0xBFB60003, "s_sendmsg dealloc_vgprs")
+  t.assert(isa.enc_v_add_f32(4, isa.src_vgpr(2), 3) == 0x06080702, "v_add_f32")
+  t.assert(isa.enc_v_sub_f32(4, isa.src_vgpr(2), 3) == 0x08080702, "v_sub_f32")
+  t.assert(isa.enc_v_mul_f32(4, isa.src_vgpr(2), 3) == 0x10080702, "v_mul_f32")
+  t.assert(isa.enc_v_sqrt_f32(4, isa.src_vgpr(2)) == 0x7E086702, "v_sqrt_f32")
+  t.assert(isa.enc_v_rsq_f32(4, isa.src_vgpr(2)) == 0x7E085D02, "v_rsq_f32")
+  t.assert(isa.enc_v_floor_f32(4, isa.src_vgpr(2)) == 0x7E084902, "v_floor_f32")
+  t.assert(isa.enc_v_lshlrev_b32(1, isa.src_inline_u(2), 0) == 0x30020082, "v_lshlrev_b32")
+  t.assert(isa.enc_v_mov_b32(0, isa.src_sgpr(10)) == 0x7E00020A, "v_mov_b32")
+
+  words = StaticArray[U32, 64].zero()
+  em = isa.Rdna3Emitter.new(&words[0], 64, 0)
+  em.s_load_b64(4, 0, 0)
+  t.assert(words[0] == 0xF4040100 && words[1] == 0xF8000000, "s_load_b64")
+  em.v_fma_f32(4, isa.src_vgpr(2), isa.src_vgpr(3), isa.src_vgpr(5))
+  t.assert(words[2] == 0xD6130004 && words[3] == 0x04160702, "v_fma_f32")
+  em.global_load_b32(4, 2)
+  t.assert(words[4] == 0xDC520000 && words[5] == 0x047C0002, "global_load_b32")
+  em.global_store_b32(2, 4)
+  t.assert(words[6] == 0xDC6A0000 && words[7] == 0x007C0402, "global_store_b32")
+end
+
+def test_pm4_allowlist_and_ir_lowering() -> Void
+  ib = StaticArray[U32, 32].zero()
+  b = pm4.Pm4Builder.new(&ib[0], 32, 0)
+  t.assert(b.emit_nop(1) == abi.corbel_ok, "emit nop")
+  t.assert(b.emit_copy_data_imm32(0x100000000, 0xC0BBE101) == abi.corbel_ok, "emit copy_data")
+  t.assert(b.pad_to_8dw() == abi.corbel_ok, "pad 8dw")
+  t.assert(pm4.verify_pm4_ib(&ib[0], b.len_dw) == abi.corbel_ok, "verify valid ib")
+
+  # Disallowed SH register must be rejected by builder and verifier.
+  t.assert(b.emit_set_sh_reg_1(0x00B000, 1) == abi.corbel_err_invalid_arg, "disallowed sh reg blocked")
+  bad_ib = StaticArray[U32, 4].zero()
+  bad_ib[0] = pm4.pkt3_header(0xFE, 1, 1)
+  t.assert(pm4.verify_pm4_ib(&bad_ib[0], 2) == abi.corbel_err_bad_opcode, "disallowed opcode blocked")
+
+  # Lower simple compute Corbel IR module to gfx1100 wave32 machine code.
+  ir_b = ir.CorbelIrBuilder.zero()
+  ir_b.init(ir.ir_stage_compute, 8, 1, 0, 128)
+  ir_b.set_workgroup(32, 1, 1)
+  k2 = ir_b.add_const_f32(2.0).to_u16
+  k3 = ir_b.add_const_f32(3.0).to_u16
+  ir_b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  ir_b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  ir_b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k2)
+  ir_b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k3)
+  ir_b.emit(ir.ir_fma_f, 4, 1, 2, 3, 0, 0)
+  ir_b.emit(ir.ir_store_buf_f, 0, 0, 4, 0, 0, 0)
+  ir_b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  mod_bytes = StaticArray[U8, 1024].zero()
+  mlen = ir_b.finalize(mod_bytes.as_slice, nil)
+  code = StaticArray[U32, 128].zero()
+  code_len: U32 = 0
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen.to_usize), &code[0], 128, &code_len) == abi.corbel_ok, "lower ok")
+  t.assert(code_len > 10 && code[code_len.to_usize - 1] == 0xBFB00000, "ends with s_endpgm")
+end

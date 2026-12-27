@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Direct Linux DRM/AMDGPU kernel UAPI bindings (@[nogc], zero libdrm/libvulkan).
+# Request codes and struct sizes verified against Linux kernel <drm/amdgpu_drm.h>
+# and <drm/drm.h>.
+
+const drm_ioctl_gem_close: U64 = 0x40086409
+const drm_ioctl_amdgpu_gem_create: U64 = 0xC0206440
+const drm_ioctl_amdgpu_gem_mmap: U64 = 0xC0086441
+const drm_ioctl_amdgpu_ctx: U64 = 0xC0106442
+const drm_ioctl_amdgpu_bo_list: U64 = 0xC0186443
+const drm_ioctl_amdgpu_cs: U64 = 0xC0186444
+const drm_ioctl_amdgpu_info: U64 = 0x40206445
+const drm_ioctl_amdgpu_gem_va: U64 = 0x40406448
+const drm_ioctl_amdgpu_wait_cs: U64 = 0xC0206449
+const drm_ioctl_amdgpu_vm: U64 = 0xC0086453
+const drm_ioctl_syncobj_create: U64 = 0xC00864BF
+const drm_ioctl_syncobj_destroy: U64 = 0xC00864C0
+const drm_ioctl_syncobj_wait: U64 = 0xC02864C3
+const drm_ioctl_syncobj_reset: U64 = 0xC01064C4
+
+const amdgpu_gem_domain_cpu: U64 = 0x1
+const amdgpu_gem_domain_gtt: U64 = 0x2
+const amdgpu_gem_domain_vram: U64 = 0x4
+
+const amdgpu_gem_create_cpu_access_req: U64 = 0x1
+const amdgpu_gem_create_no_cpu_access: U64 = 0x2
+const amdgpu_gem_create_cpu_gtt_uswc: U64 = 0x4
+const amdgpu_gem_create_vram_cleared: U64 = 0x8
+
+const amdgpu_ctx_op_alloc_ctx: U32 = 1
+const amdgpu_ctx_op_free_ctx: U32 = 2
+const amdgpu_ctx_op_query_state: U32 = 3
+const amdgpu_ctx_op_query_state2: U32 = 4
+const amdgpu_ctx_no_reset: U32 = 0
+
+const amdgpu_info_hw_ip_info: U32 = 0x02
+const amdgpu_info_dev_info: U32 = 0x16
+const amdgpu_info_memory: U32 = 0x19
+
+const amdgpu_hw_ip_gfx: U32 = 0
+const amdgpu_hw_ip_compute: U32 = 1
+const amdgpu_hw_ip_dma: U32 = 2
+
+const amdgpu_vm_op_reserve_vmid: U32 = 1
+const amdgpu_va_op_map: U32 = 1
+const amdgpu_va_op_unmap: U32 = 2
+const amdgpu_vm_page_readable: U32 = 2
+const amdgpu_vm_page_writeable: U32 = 4
+const amdgpu_vm_page_executable: U32 = 8
+
+const amdgpu_bo_list_op_create: U32 = 0
+const amdgpu_bo_list_op_destroy: U32 = 1
+
+const amdgpu_chunk_id_ib: U32 = 0x01
+const amdgpu_chunk_id_syncobj_in: U32 = 0x04
+const amdgpu_chunk_id_syncobj_out: U32 = 0x05
+
+const drm_syncobj_wait_all: U32 = 1
+const drm_syncobj_wait_for_submit: U32 = 2
+
+const o_rdwr: I32 = 2
+const o_cloexec: I32 = 0x80000
+const prot_read: I32 = 1
+const prot_write: I32 = 2
+const map_shared: I32 = 1
+const clock_monotonic: I32 = 1
+
+const amd_vendor_id: U32 = 0x1002
+const navi31_device_id: U32 = 0x744C
+
+extern "C" def sys_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def sys_close(fd: I32) -> I32 = "close"
+extern "C" def sys_ioctl(fd: I32, req: U64, arg: Ptr[U8]) -> I32 = "ioctl"
+extern "C" def sys_mmap(addr: Ptr[U8]?, len: Usize, prot: I32, flags: I32, fd: I32, off: I64) -> Ptr[U8] = "mmap"
+extern "C" def sys_munmap(addr: Ptr[U8], len: Usize) -> I32 = "munmap"
+extern "C" def sys_clock_gettime(clk_id: I32, tp: Ptr[U8]) -> I32 = "clock_gettime"
+
+@[repr(C)]
+struct DrmGemClose
+  handle: U32
+  pad: U32
+end
+
+static_assert(sizeof[DrmGemClose]() == 8, "DrmGemClose 8B")
+
+@[repr(C)]
+struct DrmAmdgpuGemCreate
+  bo_size: U64
+  alignment: U64
+  domains: U64
+  domain_flags: U64
+end
+
+static_assert(sizeof[DrmAmdgpuGemCreate]() == 32, "DrmAmdgpuGemCreate 32B")
+
+@[repr(C)]
+struct DrmAmdgpuGemMmap
+  handle_or_addr: U64
+end
+
+static_assert(sizeof[DrmAmdgpuGemMmap]() == 8, "DrmAmdgpuGemMmap 8B")
+
+@[repr(C)]
+struct DrmAmdgpuCtx
+  op: U32
+  flags: U32
+  ctx_id: U32
+  priority: I32
+end
+
+static_assert(sizeof[DrmAmdgpuCtx]() == 16, "DrmAmdgpuCtx 16B")
+
+@[repr(C)]
+struct DrmAmdgpuCtxOutState
+  flags: U64
+  hangs: U32
+  reset_status: U32
+end
+
+static_assert(sizeof[DrmAmdgpuCtxOutState]() == 16, "DrmAmdgpuCtxOutState 16B")
+
+@[repr(C)]
+struct DrmAmdgpuBoListEntry
+  bo_handle: U32
+  bo_priority: U32
+end
+
+static_assert(sizeof[DrmAmdgpuBoListEntry]() == 8, "DrmAmdgpuBoListEntry 8B")
+
+@[repr(C)]
+struct DrmAmdgpuBoListIn
+  operation: U32
+  list_handle: U32
+  bo_number: U32
+  bo_info_size: U32
+  bo_info_ptr: U64
+end
+
+static_assert(sizeof[DrmAmdgpuBoListIn]() == 24, "DrmAmdgpuBoListIn 24B")
+
+@[repr(C)]
+struct DrmAmdgpuInfo
+  return_pointer: U64
+  return_size: U32
+  query: U32
+  arg0: U64
+  arg1: U64
+end
+
+static_assert(sizeof[DrmAmdgpuInfo]() == 32, "DrmAmdgpuInfo 32B")
+
+@[repr(C)]
+struct DrmAmdgpuGemVa
+  handle: U32
+  pad0: U32
+  operation: U32
+  flags: U32
+  va_address: U64
+  offset_in_bo: U64
+  map_size: U64
+  vm_timeline_point: U64
+  vm_timeline_syncobj_out: U32
+  num_syncobj_handles: U32
+  input_fence_syncobj_handles: U64
+end
+
+static_assert(sizeof[DrmAmdgpuGemVa]() == 64, "DrmAmdgpuGemVa 64B")
+
+@[repr(C)]
+struct DrmAmdgpuVm
+  op: U32
+  flags: U32
+end
+
+static_assert(sizeof[DrmAmdgpuVm]() == 8, "DrmAmdgpuVm 8B")
+
+@[repr(C)]
+struct DrmAmdgpuCsChunk
+  chunk_id: U32
+  length_dw: U32
+  chunk_data: U64
+end
+
+static_assert(sizeof[DrmAmdgpuCsChunk]() == 16, "DrmAmdgpuCsChunk 16B")
+
+@[repr(C)]
+struct DrmAmdgpuCsChunkIb
+  pad0: U32
+  flags: U32
+  va_start: U64
+  ib_bytes: U32
+  ip_type: U32
+  ip_instance: U32
+  ring: U32
+end
+
+static_assert(sizeof[DrmAmdgpuCsChunkIb]() == 32, "DrmAmdgpuCsChunkIb 32B")
+
+@[repr(C)]
+struct DrmAmdgpuCsChunkSyncobj
+  handle: U32
+  flags: U32
+  point: U64
+end
+
+static_assert(sizeof[DrmAmdgpuCsChunkSyncobj]() == 16, "DrmAmdgpuCsChunkSyncobj 16B")
+
+@[repr(C)]
+struct DrmAmdgpuCsIn
+  ctx_id: U32
+  bo_list_handle: U32
+  num_chunks: U32
+  flags: U32
+  chunks: U64
+end
+
+static_assert(sizeof[DrmAmdgpuCsIn]() == 24, "DrmAmdgpuCsIn 24B")
+
+@[repr(C)]
+struct DrmSyncobjCreate
+  handle: U32
+  flags: U32
+end
+
+static_assert(sizeof[DrmSyncobjCreate]() == 8, "DrmSyncobjCreate 8B")
+
+@[repr(C)]
+struct DrmSyncobjDestroy
+  handle: U32
+  pad: U32
+end
+
+static_assert(sizeof[DrmSyncobjDestroy]() == 8, "DrmSyncobjDestroy 8B")
+
+@[repr(C)]
+struct DrmSyncobjWait
+  handles: U64
+  timeout_nsec: I64
+  count_handles: U32
+  flags: U32
+  first_signaled: U32
+  pad: U32
+  deadline_nsec: U64
+end
+
+static_assert(sizeof[DrmSyncobjWait]() == 40, "DrmSyncobjWait 40B")
+
+@[repr(C)]
+struct Timespec
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+static_assert(sizeof[Timespec]() == 16, "Timespec 16B")
+
+@[nogc]
+def monotonic_ns() -> U64
+  ts = Timespec.zero()
+  if sys_clock_gettime(clock_monotonic, bitcast[Ptr[U8]](&ts)) != 0
+    return 0
+  end
+  ts.tv_sec.to_u64 * 1000000000 + ts.tv_nsec.to_u64
+end
+
+@[nogc]
+def mmap_failed(p: Ptr[U8]) -> Bool
+  addr = bitcast[Usize](p)
+  addr == ~(0.to_usize)
+end

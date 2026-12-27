@@ -1,0 +1,5 @@
+name = "corbel"
+version = "0.1.0"
+memory = "nogc"
+entry = "src/lib.hln"
+opt = 2

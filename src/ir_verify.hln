@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Single-pass @[nogc] verifier for Corbel IR ("CBIR" v1).
+# Enforces BLAKE3-256 seal integrity, register initialization and type safety,
+# slot bounds, stage permissions, balanced loops, and finite execution fuel.
+
+import "blake3" as blake3
+import "abi" as abi
+import "ir" as ir
+
+const rk_uninit: U8 = 0
+const rk_f32: U8 = 1
+const rk_u32: U8 = 2
+
+struct CorbelIrReport
+  stage: U16
+  insn_count: U32
+  const_count: U32
+  max_steps: U32
+  buf_reads: U32
+  buf_writes: U32
+  tex_samples: U32
+  digest: StaticArray[U8, 32]
+end
+
+@[nogc]
+def check_reg_idx(r: U8, max_regs: U8) -> Bool
+  r < max_regs
+end
+
+@[nogc]
+def check_reg_type(reg_kind: Ptr[U8], r: U8, max_regs: U8, want: U8) -> I32
+  if !check_reg_idx(r, max_regs)
+    return ir.ir_err_bad_reg
+  end
+  got = reg_kind[r.to_usize]
+  if got == rk_uninit
+    return ir.ir_err_uninit_reg
+  end
+  if got != want
+    return ir.ir_err_bad_type
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
+  if module.len < 32 + ir.ir_seal_bytes
+    return ir.ir_err_truncated
+  end
+  hdr = ir.ir_read_header(module)
+  if hdr.magic != ir.ir_magic
+    return ir.ir_err_bad_magic
+  end
+  if hdr.version != ir.ir_version
+    return ir.ir_err_bad_version
+  end
+  if hdr.stage != ir.ir_stage_vertex && hdr.stage != ir.ir_stage_fragment && hdr.stage != ir.ir_stage_compute
+    return ir.ir_err_bad_stage
+  end
+  if hdr.max_regs == 0 || hdr.max_regs > ir.ir_max_regs
+    return ir.ir_err_bad_reg
+  end
+  if hdr.loop_fuel == 0 || hdr.loop_fuel > ir.ir_max_fuel_cap
+    return ir.ir_err_fuel_exceeded
+  end
+  if hdr.stage == ir.ir_stage_compute && (hdr.workgroup_x == 0 || hdr.workgroup_y == 0 || hdr.workgroup_z == 0)
+    return ir.ir_err_bad_stage
+  end
+
+  body_len_u64: U64 = 32 + hdr.insn_count.to_u64 * 8 + hdr.const_count.to_u64 * 4
+  if body_len_u64 + ir.ir_seal_bytes.to_u64 != module.len.to_u64
+    return ir.ir_err_truncated
+  end
+  body_len = body_len_u64.to_usize
+  expected = StaticArray[U8, 32].zero()
+  k: Usize = 0
+  while k < 32
+    expected[k] = module[body_len + k]
+    k += 1
+  end
+  actual = blake3.hash(module.slice(0, body_len))
+  if !blake3.digests_equal(expected, actual)
+    return ir.ir_err_bad_seal
+  end
+
+  reg_kind = StaticArray[U8, 64].zero()
+  loop_mult_stack = StaticArray[U64, 4].zero()
+  loop_depth: Usize = 0
+  cur_mult: U64 = 1
+  total_steps: U64 = 0
+  buf_reads: U32 = 0
+  buf_writes: U32 = 0
+  tex_samples: U32 = 0
+  saw_end = false
+
+  i: U32 = 0
+  while i < hdr.insn_count
+    ins = ir.ir_read_insn(module, 32 + i.to_usize * 8)
+    total_steps += cur_mult
+    if total_steps > hdr.loop_fuel.to_u64
+      return ir.ir_err_fuel_exceeded
+    end
+
+    op = ins.op
+    if op == ir.ir_nop
+      # No-op.
+    elsif op == ir.ir_mov_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_mov_u
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_load_const_f
+      if ins.imm16.to_u32 >= hdr.const_count
+        return ir.ir_err_bad_const
+      end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_load_const_u
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_load_const_u_hi
+      rc = check_reg_type(&reg_kind[0], ins.dst, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+    elsif op == ir.ir_add_f || op == ir.ir_sub_f || op == ir.ir_mul_f || op == ir.ir_div_f || op == ir.ir_min_f || op == ir.ir_max_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_fma_f || op == ir.ir_clamp_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_abs_f || op == ir.ir_neg_f || op == ir.ir_sqrt_f || op == ir.ir_rsqrt_f || op == ir.ir_floor_f || op == ir.ir_fract_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_add_u || op == ir.ir_sub_u || op == ir.ir_mul_u || op == ir.ir_and_u || op == ir.ir_or_u || op == ir.ir_xor_u || op == ir.ir_shl_u || op == ir.ir_shr_u
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_f2u || op == ir.ir_bitcast_f2u
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_u2f || op == ir.ir_bitcast_u2f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_cmp_lt_f || op == ir.ir_cmp_le_f || op == ir.ir_cmp_gt_f || op == ir.ir_cmp_eq_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_cmp_lt_u || op == ir.ir_cmp_eq_u
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_select_f
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_select_u
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_load_in_f
+      if ins.imm16 >= hdr.input_count.to_u16 || ins.imm16 >= ir.ir_max_stage_io
+        return ir.ir_err_bad_slot
+      end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_load_in_u
+      if ins.imm16 >= hdr.input_count.to_u16 || ins.imm16 >= ir.ir_max_stage_io
+        return ir.ir_err_bad_slot
+      end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_store_out_f
+      if ins.imm16 >= hdr.output_count.to_u16 || ins.imm16 >= ir.ir_max_stage_io
+        return ir.ir_err_bad_slot
+      end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+    elsif op == ir.ir_load_param_f
+      if ins.imm16 >= ir.ir_max_params return ir.ir_err_bad_slot end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+    elsif op == ir.ir_load_param_u
+      if ins.imm16 >= ir.ir_max_params return ir.ir_err_bad_slot end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+    elsif op == ir.ir_load_buf_f
+      if ins.flags >= ir.ir_max_buf_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_f32
+      buf_reads += 1
+    elsif op == ir.ir_load_buf_u
+      if ins.flags >= ir.ir_max_buf_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
+      reg_kind[ins.dst.to_usize] = rk_u32
+      buf_reads += 1
+    elsif op == ir.ir_store_buf_f
+      if hdr.stage != ir.ir_stage_compute return ir.ir_err_stage_disallowed end
+      if ins.flags >= ir.ir_max_buf_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      buf_writes += 1
+    elsif op == ir.ir_store_buf_u
+      if hdr.stage != ir.ir_stage_compute return ir.ir_err_stage_disallowed end
+      if ins.flags >= ir.ir_max_buf_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      buf_writes += 1
+    elsif op == ir.ir_sample_tex
+      if ins.flags >= ir.ir_max_tex_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      if ins.dst.to_u32 + 4 > hdr.max_regs.to_u32
+        return ir.ir_err_bad_reg
+      end
+      reg_kind[ins.dst.to_usize + 0] = rk_f32
+      reg_kind[ins.dst.to_usize + 1] = rk_f32
+      reg_kind[ins.dst.to_usize + 2] = rk_f32
+      reg_kind[ins.dst.to_usize + 3] = rk_f32
+      tex_samples += 1
+    elsif op == ir.ir_loop_begin
+      if ins.imm16 == 0 || loop_depth >= ir.ir_max_loop_depth
+        return ir.ir_err_bad_loop
+      end
+      next_mult = cur_mult * ins.imm16.to_u64
+      if next_mult > hdr.loop_fuel.to_u64
+        return ir.ir_err_fuel_exceeded
+      end
+      loop_mult_stack[loop_depth] = cur_mult
+      loop_depth += 1
+      cur_mult = next_mult
+    elsif op == ir.ir_loop_end
+      if loop_depth == 0
+        return ir.ir_err_bad_loop
+      end
+      loop_depth -= 1
+      cur_mult = loop_mult_stack[loop_depth]
+    elsif op == ir.ir_discard
+      if hdr.stage != ir.ir_stage_fragment
+        return ir.ir_err_stage_disallowed
+      end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+    elsif op == ir.ir_end
+      if loop_depth != 0
+        return ir.ir_err_bad_loop
+      end
+      saw_end = true
+      break
+    else
+      return ir.ir_err_bad_op
+    end
+    i += 1
+  end
+
+  if loop_depth != 0
+    return ir.ir_err_bad_loop
+  end
+  if !saw_end
+    return ir.ir_err_missing_end
+  end
+
+  if out_report != nil
+    out_report[0] = CorbelIrReport.new(
+      hdr.stage,
+      hdr.insn_count,
+      hdr.const_count,
+      total_steps.to_u32,
+      buf_reads,
+      buf_writes,
+      tex_samples,
+      actual
+    )
+  end
+  abi.corbel_ok
+end

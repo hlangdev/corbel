@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Direct unprivileged /dev/dri/renderD128 backend for AMD RDNA 3 (gfx1100).
+# Leaves system Vulkan/OpenGL/Mesa/Proton libraries untouched.
+
+import "std/binary" as binary
+import "abi" as abi
+import "amdgpu/drm_uapi" as uapi
+import "amdgpu/pm4_gfx11" as pm4
+
+const gtt_va_base: U64 = 0x0000000100000000
+
+struct AmdgpuDeviceInfo
+  device_id: U32
+  external_rev: U32
+  family: U32
+  cu_active: U32
+  rb_pipes: U32
+  va_offset: U64
+  va_max: U64
+  va_align: U64
+  gfx_ip_major: U32
+  gfx_ip_minor: U32
+  gfx_rings: U32
+  compute_ip_major: U32
+  compute_ip_minor: U32
+  compute_rings: U32
+  vram_total_bytes: U64
+  gtt_total_bytes: U64
+end
+
+struct AmdgpuBo
+  handle: U32
+  byte_len: U64
+  gpu_va: U64
+  cpu_ptr: Ptr[U8]
+  mapped: U8
+  va_mapped: U8
+end
+
+struct AmdgpuDevice
+  fd: I32
+  ctx_id: U32
+  next_va: U64
+  info: AmdgpuDeviceInfo
+end
+
+@[nogc]
+def open_render_node(out_dev: Ptr[AmdgpuDevice]) -> I32
+  fd = uapi.sys_open("/dev/dri/renderD128", uapi.o_rdwr | uapi.o_cloexec, 0)
+  if fd < 0
+    return abi.corbel_err_no_device
+  end
+  out_dev.fd = fd
+  out_dev.ctx_id = 0
+  out_dev.next_va = gtt_va_base
+  rc = query_device_info(out_dev)
+  if rc != abi.corbel_ok
+    uapi.sys_close(fd)
+    out_dev.fd = -1
+    return rc
+  end
+  ctx = uapi.DrmAmdgpuCtx.new(uapi.amdgpu_ctx_op_alloc_ctx, 0, 0, 0)
+  if uapi.sys_ioctl(fd, uapi.drm_ioctl_amdgpu_ctx, bitcast[Ptr[U8]](&ctx)) != 0
+    uapi.sys_close(fd)
+    out_dev.fd = -1
+    return abi.corbel_err_no_device
+  end
+  out_dev.ctx_id = ctx.ctx_id
+  if out_dev.info.va_offset > gtt_va_base
+    out_dev.next_va = out_dev.info.va_offset
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def close_device(dev: Ptr[AmdgpuDevice]) -> Void
+  if dev.fd < 0
+    return
+  end
+  if dev.ctx_id != 0
+    ctx = uapi.DrmAmdgpuCtx.new(uapi.amdgpu_ctx_op_free_ctx, 0, dev.ctx_id, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_ctx, bitcast[Ptr[U8]](&ctx))
+    dev.ctx_id = 0
+  end
+  uapi.sys_close(dev.fd)
+  dev.fd = -1
+end
+
+@[nogc]
+def query_device_info(dev: Ptr[AmdgpuDevice]) -> I32
+  dev_buf = StaticArray[U8, 440].zero()
+  q = uapi.DrmAmdgpuInfo.new(bitcast[Usize](&dev_buf[0]).to_u64, 440, uapi.amdgpu_info_dev_info, 0, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_info, bitcast[Ptr[U8]](&q)) != 0
+    return abi.corbel_err_no_device
+  end
+  s = dev_buf.as_slice
+  dev.info.device_id = binary.get_u32_le(s, 0)
+  dev.info.external_rev = binary.get_u32_le(s, 8)
+  dev.info.family = binary.get_u32_le(s, 16)
+  dev.info.cu_active = binary.get_u32_le(s, 48)
+  dev.info.rb_pipes = binary.get_u32_le(s, 124)
+  dev.info.va_offset = binary.get_u64_le(s, 144)
+  dev.info.va_max = binary.get_u64_le(s, 152)
+  dev.info.va_align = binary.get_u64_le(s, 160)
+
+  ip_buf = StaticArray[U8, 40].zero()
+  qg = uapi.DrmAmdgpuInfo.new(bitcast[Usize](&ip_buf[0]).to_u64, 40, uapi.amdgpu_info_hw_ip_info, uapi.amdgpu_hw_ip_gfx.to_u64, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_info, bitcast[Ptr[U8]](&qg)) == 0
+    ips = ip_buf.as_slice
+    dev.info.gfx_ip_major = binary.get_u32_le(ips, 0)
+    dev.info.gfx_ip_minor = binary.get_u32_le(ips, 4)
+    dev.info.gfx_rings = binary.get_u32_le(ips, 24)
+  end
+
+  ip_buf = StaticArray[U8, 40].zero()
+  qc = uapi.DrmAmdgpuInfo.new(bitcast[Usize](&ip_buf[0]).to_u64, 40, uapi.amdgpu_info_hw_ip_info, uapi.amdgpu_hw_ip_compute.to_u64, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_info, bitcast[Ptr[U8]](&qc)) == 0
+    ips = ip_buf.as_slice
+    dev.info.compute_ip_major = binary.get_u32_le(ips, 0)
+    dev.info.compute_ip_minor = binary.get_u32_le(ips, 4)
+    dev.info.compute_rings = binary.get_u32_le(ips, 24)
+  end
+
+  mem_buf = StaticArray[U8, 96].zero()
+  qm = uapi.DrmAmdgpuInfo.new(bitcast[Usize](&mem_buf[0]).to_u64, 96, uapi.amdgpu_info_memory, 0, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_info, bitcast[Ptr[U8]](&qm)) == 0
+    ms = mem_buf.as_slice
+    dev.info.vram_total_bytes = binary.get_u64_le(ms, 0)
+    dev.info.gtt_total_bytes = binary.get_u64_le(ms, 64)
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def check_ctx_healthy(dev: Ptr[AmdgpuDevice]) -> I32
+  ctx = uapi.DrmAmdgpuCtx.new(uapi.amdgpu_ctx_op_query_state, 0, dev.ctx_id, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_ctx, bitcast[Ptr[U8]](&ctx)) != 0
+    return abi.corbel_err_gpu_reset
+  end
+  out = bitcast[Ptr[uapi.DrmAmdgpuCtxOutState]](&ctx)
+  if out[0].reset_status != uapi.amdgpu_ctx_no_reset || out[0].hangs != 0
+    return abi.corbel_err_gpu_reset
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def reserve_vmid(dev: Ptr[AmdgpuDevice]) -> I32
+  vm = uapi.DrmAmdgpuVm.new(uapi.amdgpu_vm_op_reserve_vmid, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_vm, bitcast[Ptr[U8]](&vm)) != 0
+    return abi.corbel_err_no_device
+  end
+  abi.corbel_ok
+end
+
+@[nogc]
+def align_up(v: U64, align: U64) -> U64
+  if align <= 1
+    return v
+  end
+  m = align - 1
+  (v + m) & (~m)
+end
+
+@[nogc]
+def alloc_gtt_bo(dev: Ptr[AmdgpuDevice], req_bytes: U64, out_bo: Ptr[AmdgpuBo]) -> I32
+  size = align_up(req_bytes, 4096)
+  gem = uapi.DrmAmdgpuGemCreate.new(size, 4096, uapi.amdgpu_gem_domain_gtt, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_gem_create, bitcast[Ptr[U8]](&gem)) != 0
+    return abi.corbel_err_full
+  end
+  handle = (gem.bo_size & 0xFFFFFFFF).to_u32
+
+  mm = uapi.DrmAmdgpuGemMmap.new(handle.to_u64)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_gem_mmap, bitcast[Ptr[U8]](&mm)) != 0
+    cl = uapi.DrmGemClose.new(handle, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_gem_close, bitcast[Ptr[U8]](&cl))
+    return abi.corbel_err_full
+  end
+  cpu = uapi.sys_mmap(nil, size.to_usize, uapi.prot_read | uapi.prot_write, uapi.map_shared, dev.fd, mm.handle_or_addr.to_i64)
+  if uapi.mmap_failed(cpu)
+    cl = uapi.DrmGemClose.new(handle, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_gem_close, bitcast[Ptr[U8]](&cl))
+    return abi.corbel_err_full
+  end
+
+  va_align: U64 = 4096
+  if dev.info.va_align >= 4096
+    va_align = dev.info.va_align
+  end
+  va = align_up(dev.next_va, va_align)
+  dev.next_va = va + size
+
+  vm_flags = uapi.amdgpu_vm_page_readable | uapi.amdgpu_vm_page_writeable | uapi.amdgpu_vm_page_executable
+  gva = uapi.DrmAmdgpuGemVa.new(handle, 0, uapi.amdgpu_va_op_map, vm_flags, va, 0, size, 0, 0, 0, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_gem_va, bitcast[Ptr[U8]](&gva)) != 0
+    uapi.sys_munmap(cpu, size.to_usize)
+    cl = uapi.DrmGemClose.new(handle, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_gem_close, bitcast[Ptr[U8]](&cl))
+    return abi.corbel_err_bounds
+  end
+
+  out_bo[0] = AmdgpuBo.new(handle, size, va, cpu, 1, 1)
+  abi.corbel_ok
+end
+
+@[nogc]
+def free_bo(dev: Ptr[AmdgpuDevice], bo: Ptr[AmdgpuBo]) -> Void
+  if bo.handle == 0
+    return
+  end
+  if bo.va_mapped != 0
+    gva = uapi.DrmAmdgpuGemVa.new(bo.handle, 0, uapi.amdgpu_va_op_unmap, 0, bo.gpu_va, 0, bo.byte_len, 0, 0, 0, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_gem_va, bitcast[Ptr[U8]](&gva))
+    bo.va_mapped = 0
+  end
+  if bo.mapped != 0
+    uapi.sys_munmap(bo.cpu_ptr, bo.byte_len.to_usize)
+    bo.mapped = 0
+  end
+  cl = uapi.DrmGemClose.new(bo.handle, 0)
+  uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_gem_close, bitcast[Ptr[U8]](&cl))
+  bo.handle = 0
+end
+
+# Submits a verified PM4 IB to the compute ring and waits with a bounded timeout.
+@[nogc]
+def submit_ib_and_wait(
+  dev: Ptr[AmdgpuDevice],
+  ib_bo: Ptr[AmdgpuBo],
+  ib_len_dw: U32,
+  extra_bo_handle: U32,
+  timeout_ms: U64
+) -> I32
+  vrc = pm4.verify_pm4_ib(bitcast[Ptr[U32]](ib_bo.cpu_ptr), ib_len_dw)
+  if vrc != abi.corbel_ok
+    return vrc
+  end
+  if dev.info.device_id != uapi.navi31_device_id || dev.info.compute_ip_major != 11
+    return abi.corbel_err_no_device
+  end
+
+  entries = StaticArray[uapi.DrmAmdgpuBoListEntry, 2].zero()
+  bo_count: U32 = 1
+  entries[0] = uapi.DrmAmdgpuBoListEntry.new(ib_bo.handle, 0)
+  if extra_bo_handle != 0 && extra_bo_handle != ib_bo.handle
+    entries[1] = uapi.DrmAmdgpuBoListEntry.new(extra_bo_handle, 0)
+    bo_count = 2
+  end
+
+  bl = uapi.DrmAmdgpuBoListIn.new(
+    uapi.amdgpu_bo_list_op_create,
+    0,
+    bo_count,
+    8,
+    bitcast[Usize](&entries[0]).to_u64
+  )
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_bo_list, bitcast[Ptr[U8]](&bl)) != 0
+    return abi.corbel_err_invalid_arg
+  end
+  list_handle = bl.operation
+
+  so = uapi.DrmSyncobjCreate.new(0, 0)
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_syncobj_create, bitcast[Ptr[U8]](&so)) != 0
+    bld = uapi.DrmAmdgpuBoListIn.new(uapi.amdgpu_bo_list_op_destroy, list_handle, 0, 0, 0)
+    uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_bo_list, bitcast[Ptr[U8]](&bld))
+    return abi.corbel_err_invalid_arg
+  end
+
+  ib = uapi.DrmAmdgpuCsChunkIb.new(0, 0, ib_bo.gpu_va, ib_len_dw * 4, uapi.amdgpu_hw_ip_compute, 0, 0)
+  so_chunk = uapi.DrmAmdgpuCsChunkSyncobj.new(so.handle, 0, 0)
+
+  chunks = StaticArray[uapi.DrmAmdgpuCsChunk, 2].zero()
+  chunks[0] = uapi.DrmAmdgpuCsChunk.new(uapi.amdgpu_chunk_id_ib, 8, bitcast[Usize](&ib).to_u64)
+  chunks[1] = uapi.DrmAmdgpuCsChunk.new(uapi.amdgpu_chunk_id_syncobj_out, 4, bitcast[Usize](&so_chunk).to_u64)
+
+  chunk_ptrs = StaticArray[U64, 2].zero()
+  chunk_ptrs[0] = bitcast[Usize](&chunks[0]).to_u64
+  chunk_ptrs[1] = bitcast[Usize](&chunks[1]).to_u64
+
+  cs = uapi.DrmAmdgpuCsIn.new(dev.ctx_id, list_handle, 2, 0, bitcast[Usize](&chunk_ptrs[0]).to_u64)
+  res = abi.corbel_ok
+  if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_cs, bitcast[Ptr[U8]](&cs)) != 0
+    res = abi.corbel_err_gpu_reset
+  else
+    deadline = (uapi.monotonic_ns() + timeout_ms * 1000000).to_i64
+    so_arr = StaticArray[U32, 1].zero()
+    so_arr[0] = so.handle
+    sw = uapi.DrmSyncobjWait.new(
+      bitcast[Usize](&so_arr[0]).to_u64,
+      deadline,
+      1,
+      uapi.drm_syncobj_wait_all | uapi.drm_syncobj_wait_for_submit,
+      0,
+      0,
+      0
+    )
+    if uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_syncobj_wait, bitcast[Ptr[U8]](&sw)) != 0
+      res = abi.corbel_err_timeout
+    end
+  end
+
+  sod = uapi.DrmSyncobjDestroy.new(so.handle, 0)
+  uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_syncobj_destroy, bitcast[Ptr[U8]](&sod))
+  bld = uapi.DrmAmdgpuBoListIn.new(uapi.amdgpu_bo_list_op_destroy, list_handle, 0, 0, 0)
+  uapi.sys_ioctl(dev.fd, uapi.drm_ioctl_amdgpu_bo_list, bitcast[Ptr[U8]](&bld))
+
+  if res == abi.corbel_ok
+    res = check_ctx_healthy(dev)
+  end
+  res
+end

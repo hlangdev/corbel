@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Corbel IR ("CBIR" v1) fixed-width bytecode representation and builder.
+
+import "std/binary" as binary
+import "blake3" as blake3
+import "abi" as abi
+
+const ir_magic: U32 = 0x52494243
+const ir_version: U16 = 1
+const ir_seal_bytes: Usize = 32
+const ir_max_regs: U8 = 64
+const ir_max_loop_depth: Usize = 4
+const ir_max_fuel_cap: U32 = 65536
+const ir_max_buf_slots: U8 = 16
+const ir_max_tex_slots: U8 = 8
+const ir_max_stage_io: U16 = 32
+const ir_max_params: U16 = 32
+
+const ir_stage_vertex: U16 = 1
+const ir_stage_fragment: U16 = 2
+const ir_stage_compute: U16 = 3
+
+const ir_nop: U8 = 0
+const ir_mov_f: U8 = 1
+const ir_mov_u: U8 = 2
+const ir_load_const_f: U8 = 3
+const ir_load_const_u: U8 = 4
+const ir_load_const_u_hi: U8 = 5
+const ir_add_f: U8 = 6
+const ir_sub_f: U8 = 7
+const ir_mul_f: U8 = 8
+const ir_div_f: U8 = 9
+const ir_fma_f: U8 = 10
+const ir_min_f: U8 = 11
+const ir_max_f: U8 = 12
+const ir_clamp_f: U8 = 13
+const ir_abs_f: U8 = 14
+const ir_neg_f: U8 = 15
+const ir_sqrt_f: U8 = 16
+const ir_rsqrt_f: U8 = 17
+const ir_floor_f: U8 = 18
+const ir_fract_f: U8 = 19
+const ir_add_u: U8 = 20
+const ir_sub_u: U8 = 21
+const ir_mul_u: U8 = 22
+const ir_and_u: U8 = 23
+const ir_or_u: U8 = 24
+const ir_xor_u: U8 = 25
+const ir_shl_u: U8 = 26
+const ir_shr_u: U8 = 27
+const ir_f2u: U8 = 28
+const ir_u2f: U8 = 29
+const ir_bitcast_f2u: U8 = 30
+const ir_bitcast_u2f: U8 = 31
+const ir_cmp_lt_f: U8 = 32
+const ir_cmp_le_f: U8 = 33
+const ir_cmp_gt_f: U8 = 34
+const ir_cmp_eq_f: U8 = 35
+const ir_cmp_lt_u: U8 = 36
+const ir_cmp_eq_u: U8 = 37
+const ir_select_f: U8 = 38
+const ir_select_u: U8 = 39
+const ir_load_in_f: U8 = 40
+const ir_load_in_u: U8 = 41
+const ir_store_out_f: U8 = 42
+const ir_load_buf_f: U8 = 43
+const ir_load_buf_u: U8 = 44
+const ir_store_buf_f: U8 = 45
+const ir_store_buf_u: U8 = 46
+const ir_sample_tex: U8 = 47
+const ir_load_param_f: U8 = 48
+const ir_load_param_u: U8 = 49
+const ir_loop_begin: U8 = 50
+const ir_loop_end: U8 = 51
+const ir_discard: U8 = 52
+const ir_end: U8 = 53
+
+const ir_err_bad_magic: I32 = -101
+const ir_err_bad_version: I32 = -102
+const ir_err_bad_stage: I32 = -103
+const ir_err_bad_seal: I32 = -104
+const ir_err_truncated: I32 = -105
+const ir_err_bad_reg: I32 = -106
+const ir_err_uninit_reg: I32 = -107
+const ir_err_bad_type: I32 = -108
+const ir_err_bad_op: I32 = -109
+const ir_err_bad_slot: I32 = -110
+const ir_err_bad_loop: I32 = -111
+const ir_err_fuel_exceeded: I32 = -112
+const ir_err_stage_disallowed: I32 = -113
+const ir_err_missing_end: I32 = -114
+const ir_err_bad_const: I32 = -115
+
+@[repr(C)]
+struct CorbelIrHeader
+  magic: U32
+  version: U16
+  stage: U16
+  insn_count: U32
+  const_count: U32
+  loop_fuel: U32
+  input_count: U8
+  output_count: U8
+  max_regs: U8
+  flags: U8
+  workgroup_x: U16
+  workgroup_y: U16
+  workgroup_z: U16
+  reserved: U16
+end
+
+static_assert(sizeof[CorbelIrHeader]() == 32, "CorbelIrHeader must be 32 bytes")
+
+@[repr(C)]
+struct CorbelIrInsn
+  op: U8
+  dst: U8
+  a: U8
+  b: U8
+  c: U8
+  flags: U8
+  imm16: U16
+end
+
+static_assert(sizeof[CorbelIrInsn]() == 8, "CorbelIrInsn must be 8 bytes")
+
+@[nogc]
+def ir_write_header(buf: Slice[U8], h: CorbelIrHeader) -> Void
+  binary.put_u32_le(buf, 0, h.magic)
+  binary.put_u16_le(buf, 4, h.version)
+  binary.put_u16_le(buf, 6, h.stage)
+  binary.put_u32_le(buf, 8, h.insn_count)
+  binary.put_u32_le(buf, 12, h.const_count)
+  binary.put_u32_le(buf, 16, h.loop_fuel)
+  buf[20] = h.input_count
+  buf[21] = h.output_count
+  buf[22] = h.max_regs
+  buf[23] = h.flags
+  binary.put_u16_le(buf, 24, h.workgroup_x)
+  binary.put_u16_le(buf, 26, h.workgroup_y)
+  binary.put_u16_le(buf, 28, h.workgroup_z)
+  binary.put_u16_le(buf, 30, h.reserved)
+end
+
+@[nogc]
+def ir_read_header(buf: Slice[U8]) -> CorbelIrHeader
+  CorbelIrHeader.new(
+    binary.get_u32_le(buf, 0),
+    binary.get_u16_le(buf, 4),
+    binary.get_u16_le(buf, 6),
+    binary.get_u32_le(buf, 8),
+    binary.get_u32_le(buf, 12),
+    binary.get_u32_le(buf, 16),
+    buf[20],
+    buf[21],
+    buf[22],
+    buf[23],
+    binary.get_u16_le(buf, 24),
+    binary.get_u16_le(buf, 26),
+    binary.get_u16_le(buf, 28),
+    binary.get_u16_le(buf, 30)
+  )
+end
+
+@[nogc]
+def ir_write_insn(buf: Slice[U8], off: Usize, ins: CorbelIrInsn) -> Void
+  buf[off + 0] = ins.op
+  buf[off + 1] = ins.dst
+  buf[off + 2] = ins.a
+  buf[off + 3] = ins.b
+  buf[off + 4] = ins.c
+  buf[off + 5] = ins.flags
+  binary.put_u16_le(buf, off + 6, ins.imm16)
+end
+
+@[nogc]
+def ir_read_insn(buf: Slice[U8], off: Usize) -> CorbelIrInsn
+  CorbelIrInsn.new(
+    buf[off + 0],
+    buf[off + 1],
+    buf[off + 2],
+    buf[off + 3],
+    buf[off + 4],
+    buf[off + 5],
+    binary.get_u16_le(buf, off + 6)
+  )
+end
+
+@[nogc]
+def ir_const_offset(hdr: CorbelIrHeader) -> Usize
+  32 + hdr.insn_count.to_usize * 8
+end
+
+@[nogc]
+def ir_read_const_f32(module: Slice[U8], hdr: CorbelIrHeader, idx: U16) -> F32
+  off = ir_const_offset(hdr) + idx.to_usize * 4
+  bits = binary.get_u32_le(module, off)
+  abi.unpack_f32(bits)
+end
+
+struct CorbelIrBuilder
+  insns: StaticArray[CorbelIrInsn, 512]
+  insn_count: U32
+  consts: StaticArray[F32, 64]
+  const_count: U32
+  stage: U16
+  max_regs: U8
+  input_count: U8
+  output_count: U8
+  loop_fuel: U32
+  wg_x: U16
+  wg_y: U16
+  wg_z: U16
+
+  @[nogc]
+  mut def init(stage: U16, max_regs: U8, input_count: U8, output_count: U8, loop_fuel: U32) -> Void
+    @insn_count = 0
+    @const_count = 0
+    @stage = stage
+    @max_regs = max_regs
+    @input_count = input_count
+    @output_count = output_count
+    @loop_fuel = loop_fuel
+    @wg_x = 1
+    @wg_y = 1
+    @wg_z = 1
+  end
+
+  @[nogc]
+  mut def set_workgroup(x: U16, y: U16, z: U16) -> Void
+    @wg_x = x
+    @wg_y = y
+    @wg_z = z
+  end
+
+  @[nogc]
+  mut def add_const_f32(v: F32) -> I32
+    if @const_count >= 64
+      return -1
+    end
+    idx = @const_count.to_i32
+    @consts[@const_count.to_usize] = v
+    @const_count += 1
+    idx
+  end
+
+  @[nogc]
+  mut def emit(op: U8, dst: U8, a: U8, b: U8, c: U8, flags: U8, imm16: U16) -> I32
+    if @insn_count >= 512
+      return abi.corbel_err_full
+    end
+    @insns[@insn_count.to_usize] = CorbelIrInsn.new(op, dst, a, b, c, flags, imm16)
+    @insn_count += 1
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  def finalize(out_buf: Slice[U8], out_digest: Ptr[StaticArray[U8, 32]]?) -> I64
+    body_len: Usize = 32 + @insn_count.to_usize * 8 + @const_count.to_usize * 4
+    if body_len + ir_seal_bytes > out_buf.len
+      return -1
+    end
+    hdr = CorbelIrHeader.new(
+      ir_magic,
+      ir_version,
+      @stage,
+      @insn_count,
+      @const_count,
+      @loop_fuel,
+      @input_count,
+      @output_count,
+      @max_regs,
+      0,
+      @wg_x,
+      @wg_y,
+      @wg_z,
+      0
+    )
+    ir_write_header(out_buf, hdr)
+    i: U32 = 0
+    while i < @insn_count
+      ir_write_insn(out_buf, 32 + i.to_usize * 8, @insns[i.to_usize])
+      i += 1
+    end
+    c_off: Usize = 32 + @insn_count.to_usize * 8
+    j: U32 = 0
+    while j < @const_count
+      binary.put_u32_le(out_buf, c_off + j.to_usize * 4, abi.pack_f32(@consts[j.to_usize]))
+      j += 1
+    end
+    digest = blake3.hash(out_buf.slice(0, body_len))
+    k: Usize = 0
+    while k < ir_seal_bytes
+      out_buf[body_len + k] = digest[k]
+      k += 1
+    end
+    if out_digest != nil
+      out_digest[0] = digest
+    end
+    (body_len + ir_seal_bytes).to_i64
+  end
+end

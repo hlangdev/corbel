@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "abi" as abi
+import "ir" as ir
+import "ir_verify" as ir_verify
+
+def test_corbel_ir_verifier() -> Void
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 8, 1, 0, 256)
+  b.set_workgroup(32, 1, 1)
+  c_two = b.add_const_f32(2.0).to_u16
+  c_one = b.add_const_f32(1.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, c_two)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, c_one)
+  b.emit(ir.ir_fma_f, 4, 1, 2, 3, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 4, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  mod_buf = StaticArray[U8, 2048].zero()
+  digest = StaticArray[U8, 32].zero()
+  mlen = b.finalize(mod_buf.as_slice, &digest)
+  t.assert(mlen > 64, "module len")
+
+  rep = ir_verify.CorbelIrReport.zero()
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, mlen.to_usize), &rep) == abi.corbel_ok, "valid compute ir")
+  t.assert(rep.buf_reads == 1 && rep.buf_writes == 1, "buf access counts")
+
+  mod_buf[35] = mod_buf[35] ^ 1
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, mlen.to_usize), &rep) == ir.ir_err_bad_seal, "seal tamper")
+
+  b2 = ir.CorbelIrBuilder.zero()
+  b2.init(ir.ir_stage_fragment, 8, 0, 1, 64)
+  b2.emit(ir.ir_store_out_f, 0, 3, 0, 0, 0, 0)
+  b2.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l2 = b2.finalize(mod_buf.as_slice, nil)
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l2.to_usize), &rep) == ir.ir_err_uninit_reg, "uninit reg")
+
+  b3 = ir.CorbelIrBuilder.zero()
+  b3.init(ir.ir_stage_fragment, 8, 0, 0, 64)
+  c0 = b3.add_const_f32(1.0).to_u16
+  b3.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  b3.emit(ir.ir_load_const_f, 1, 0, 0, 0, 0, c0)
+  b3.emit(ir.ir_store_buf_f, 0, 0, 1, 0, 0, 0)
+  b3.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l3 = b3.finalize(mod_buf.as_slice, nil)
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l3.to_usize), &rep) == ir.ir_err_stage_disallowed, "frag store disallowed")
+
+  b4 = ir.CorbelIrBuilder.zero()
+  b4.init(ir.ir_stage_compute, 8, 0, 0, 32)
+  b4.set_workgroup(1, 1, 1)
+  b4.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 100)
+  b4.emit(ir.ir_nop, 0, 0, 0, 0, 0, 0)
+  b4.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b4.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l4 = b4.finalize(mod_buf.as_slice, nil)
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l4.to_usize), &rep) == ir.ir_err_fuel_exceeded, "fuel exceeded")
+
+  b5 = ir.CorbelIrBuilder.zero()
+  b5.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b5.set_workgroup(1, 1, 1)
+  b5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 4)
+  b5.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l5 = b5.finalize(mod_buf.as_slice, nil)
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l5.to_usize), &rep) == ir.ir_err_bad_loop, "unbalanced loop")
+end

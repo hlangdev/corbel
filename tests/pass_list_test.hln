@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "abi" as abi
+import "pass_list" as pass_list
+
+def test_pass_list_hazards_and_budget() -> Void
+  pl = pass_list.PassList.zero()
+  pl.reset()
+
+  p0 = pass_list.PassEntry.zero()
+  p0.kind = pass_list.pass_kind_graphics
+  p0.width = 640
+  p0.height = 360
+  p0.write_texs.set_slot(0)
+  p0.draw_budget = 10
+  p0.vram_bytes = 4 * 1024 * 1024
+
+  p1 = pass_list.PassEntry.zero()
+  p1.kind = pass_list.pass_kind_compute
+  p1.read_texs.set_slot(0)
+  p1.write_bufs.set_slot(70)
+  p1.dispatch_budget = 4
+  p1.vram_bytes = 1 * 1024 * 1024
+
+  p2 = pass_list.PassEntry.zero()
+  p2.kind = pass_list.pass_kind_transfer
+  p2.read_bufs.set_slot(70)
+  p2.write_bufs.set_slot(71)
+  p2.vram_bytes = 512 * 1024
+
+  t.assert(pl.add_pass(p0) == 0, "add p0")
+  t.assert(pl.add_pass(p1) == 1, "add p1")
+  t.assert(pl.add_pass(p2) == 2, "add p2")
+
+  budget = pass_list.PassBudget.new(64, 16, 16 * 1024 * 1024)
+  t.assert(pl.finalize(budget) == abi.corbel_ok, "finalize ok")
+  t.assert(pl.passes[0].sync_before_kind == pass_list.sync_none, "p0 no sync")
+  t.assert((pl.passes[1].sync_before_kind & pass_list.sync_raw) != 0, "p1 raw sync")
+  t.assert(pl.passes[1].sync_before_src_pass == 0, "p1 waits p0")
+  t.assert((pl.passes[2].sync_before_kind & pass_list.sync_raw) != 0, "p2 raw sync")
+  t.assert(pl.passes[2].sync_before_src_pass == 1, "p2 waits p1")
+  t.assert(pl.sync_count == 2, "sync count 2")
+
+  tight = pass_list.PassBudget.new(5, 16, 16 * 1024 * 1024)
+  t.assert(pl.finalize(tight) == abi.corbel_err_budget, "budget exceeded")
+end

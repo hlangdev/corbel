@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "blake3" as blake3
+import "abi" as abi
+
+def test_abi_sizes_and_blake3() -> Void
+  t.assert(sizeof[abi.CorbelHeader]() == 32, "CorbelHeader 32B")
+  t.assert(sizeof[abi.CorbelCmd]() == 32, "CorbelCmd 32B")
+  t.assert(sizeof[abi.CorbelBufId]() == 8, "CorbelBufId 8B")
+  t.assert(sizeof[abi.CorbelTexId]() == 8, "CorbelTexId 8B")
+  t.assert(sizeof[abi.CorbelPipeId]() == 8, "CorbelPipeId 8B")
+  t.assert(sizeof[abi.CorbelFenceVal]() == 8, "CorbelFenceVal 8B")
+  t.assert(sizeof[abi.CorbelBufSlice]() == 16, "CorbelBufSlice 16B")
+  t.assert(sizeof[abi.CorbelVertex]() == 48, "CorbelVertex 48B")
+
+  empty = StaticArray[U8, 1].zero()
+  d = blake3.hash(empty.as_slice.slice(0, 0))
+  t.assert(d[0] == 0xAF && d[1] == 0x13 && d[2] == 0x49 && d[3] == 0xB9, "blake3 empty[0..4]")
+  t.assert(d[4] == 0xF5 && d[5] == 0xF9 && d[6] == 0xA1 && d[7] == 0xA6, "blake3 empty[4..8]")
+end
+
+def test_tape_verify_and_handles() -> Void
+  table = abi.CorbelResourceTable.zero()
+  ctex = table.register_tex(0, 64, 64, abi.corbel_fmt_rgba8_unorm, abi.corbel_tex_color_target)
+  dtex = table.register_tex(1, 64, 64, abi.corbel_fmt_d32f, abi.corbel_tex_depth_target)
+  vbuf = table.register_buf(0, 48 * 3, abi.corbel_usage_vertex)
+  pipe = table.register_pipe(0, abi.corbel_pipe_graphics, abi.corbel_blend_none, abi.corbel_cull_none, 1, 1)
+
+  raw = StaticArray[U8, 2048].zero()
+  w = abi.CorbelTapeWriter.zero()
+  t.assert(w.init(raw.as_slice, 16) == abi.corbel_ok, "writer init")
+  t.assert(w.push_begin_pass(0, ctex, dtex, true) == abi.corbel_ok, "begin pass")
+  t.assert(w.push_clear_color(0, ctex, 0.1, 0.2, 0.3, 1.0) == abi.corbel_ok, "clear color")
+  t.assert(w.push_clear_depth(0, dtex, 1.0) == abi.corbel_ok, "clear depth")
+  t.assert(w.push_bind_pipe(0, pipe) == abi.corbel_ok, "bind pipe")
+  t.assert(w.push_draw_non_indexed(0, vbuf, 0, 3, ctex, false) == abi.corbel_ok, "draw")
+  t.assert(w.push_end_pass(0) == abi.corbel_ok, "end pass")
+  tape_len = w.finalize()
+  t.assert(tape_len > 64, "finalize len")
+
+  rep = abi.CorbelTapeReport.zero()
+  t.assert(abi.verify_corbel_tape(raw.as_slice.slice(0, tape_len.to_usize), &table, &rep) == abi.corbel_ok, "verify ok")
+  t.assert(rep.cmd_count == 6 && rep.pass_count == 1 && rep.draw_count == 1, "report counts")
+
+  raw[40] = raw[40] ^ 0xFF
+  t.assert(abi.verify_corbel_tape(raw.as_slice.slice(0, tape_len.to_usize), &table, &rep) == abi.corbel_err_bad_seal, "tamper rejected")
+  raw[40] = raw[40] ^ 0xFF
+
+  t.assert(table.retire_buf(vbuf) == abi.corbel_ok, "retire buf")
+  t.assert(abi.verify_corbel_tape(raw.as_slice.slice(0, tape_len.to_usize), &table, &rep) == abi.corbel_err_bounds, "retired handle rejected")
+  vbuf2 = table.register_buf(0, 48 * 3, abi.corbel_usage_vertex)
+  t.assert(vbuf2.gen != vbuf.gen, "gen bumped")
+  t.assert(abi.verify_corbel_tape(raw.as_slice.slice(0, tape_len.to_usize), &table, &rep) == abi.corbel_err_bounds, "stale gen rejected")
+
+  raw2 = StaticArray[U8, 1024].zero()
+  w2 = abi.CorbelTapeWriter.zero()
+  t.assert(w2.init(raw2.as_slice, 8) == abi.corbel_ok, "w2 init")
+  t.assert(w2.push_begin_pass(0, ctex, dtex, false) == abi.corbel_ok, "w2 begin pass")
+  len2 = w2.finalize()
+  t.assert(abi.verify_corbel_tape(raw2.as_slice.slice(0, len2.to_usize), &table, &rep) == abi.corbel_err_pass_state, "unclosed pass rejected")
+
+  bad_tex = table.register_tex(9, 16, 16, 999, abi.corbel_tex_sampled)
+  t.assert(bad_tex.gen == 0, "bad format rejected")
+end

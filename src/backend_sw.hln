@@ -1,0 +1,962 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic @[nogc] software rasterizer ("corbel-sw") and Corbel IR
+# interpreter. Uses classic published prior art:
+# - Pineda (1988) half-space edge-function triangle rasterization
+# - Catmull (1974) depth buffer
+# - Blinn-Phong (1977) and Cook-Torrance microfacet BRDF (1982)
+
+import "std/binary" as binary
+import "abi" as abi
+import "ir" as ir
+import "ir_verify" as ir_verify
+
+const sw_max_buf_bindings: Usize = 16
+const sw_max_tex_bindings: Usize = 8
+
+@[nogc]
+def f32_abs(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+def f32_min(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def f32_max(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def f32_clamp(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def f32_floor(x: F32) -> F32
+  i = x.to_i32
+  fi = i.to_f32
+  if fi > x
+    return fi - 1.0
+  end
+  fi
+end
+
+@[nogc]
+def f32_fract(x: F32) -> F32
+  x - f32_floor(x)
+end
+
+@[nogc]
+def f32_rsqrt(x: F32) -> F32
+  if x <= 0.0
+    return 0.0
+  end
+  bits = abi.pack_f32(x)
+  guess_bits = 0x5F3759DF.to_u32 - (bits >> 1)
+  y = abi.unpack_f32(guess_bits)
+  half = 0.5.to_f32 * x
+  y = y * (1.5.to_f32 - half * y * y)
+  y = y * (1.5.to_f32 - half * y * y)
+  y = y * (1.5.to_f32 - half * y * y)
+  y
+end
+
+@[nogc]
+def f32_sqrt(x: F32) -> F32
+  if x <= 0.0
+    return 0.0
+  end
+  x * f32_rsqrt(x)
+end
+
+@[nogc]
+def linear_to_srgb_u8(v: F32) -> U8
+  c = f32_clamp(v, 0.0, 1.0)
+  # Piecewise gamma 2.2 approximation avoiding libm powf.
+  s = c
+  if c <= 0.0031308
+    s = c * 12.92
+  else
+    r = f32_sqrt(c)
+    s = 1.055 * (r * f32_sqrt(r)) * 0.96 + 0.04 * r - 0.055
+    s = f32_clamp(s, 0.0, 1.0)
+  end
+  (s * 255.0 + 0.5).to_i32.to_u8
+end
+
+@[nogc]
+def unorm_to_u8(v: F32) -> U8
+  c = f32_clamp(v, 0.0, 1.0)
+  (c * 255.0 + 0.5).to_i32.to_u8
+end
+
+struct SwVec4
+  x: F32
+  y: F32
+  z: F32
+  w: F32
+end
+
+struct SwSurface
+  width: U32
+  height: U32
+  fmt: U32
+  pixels: Ptr[U8]
+  pixel_bytes: Usize
+  depth: Ptr[F32]
+  depth_count: Usize
+
+  @[nogc]
+  def is_valid() -> Bool
+    @width > 0 && @height > 0 && abi.ptr_is_nonnull[U8](@pixels) && @pixel_bytes >= (@width.to_usize * @height.to_usize * 4)
+  end
+
+  @[nogc]
+  def clear_color(r: F32, g: F32, b: F32, a: F32) -> Void
+    if !self.is_valid()
+      return
+    end
+    rb: U8 = 0
+    gb: U8 = 0
+    bb: U8 = 0
+    ab: U8 = unorm_to_u8(a)
+    if @fmt == abi.corbel_fmt_rgba8_srgb
+      rb = linear_to_srgb_u8(r)
+      gb = linear_to_srgb_u8(g)
+      bb = linear_to_srgb_u8(b)
+    else
+      rb = unorm_to_u8(r)
+      gb = unorm_to_u8(g)
+      bb = unorm_to_u8(b)
+    end
+    count = @width.to_usize * @height.to_usize
+    i: Usize = 0
+    while i < count
+      off = i * 4
+      @pixels[off + 0] = rb
+      @pixels[off + 1] = gb
+      @pixels[off + 2] = bb
+      @pixels[off + 3] = ab
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def clear_depth(d: F32) -> Void
+    if !abi.ptr_is_nonnull[F32](@depth)
+      return
+    end
+    count = @width.to_usize * @height.to_usize
+    if count > @depth_count
+      count = @depth_count
+    end
+    i: Usize = 0
+    while i < count
+      @depth[i] = d
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def read_rgba8(x: U32, y: U32) -> StaticArray[U8, 4]
+    out = StaticArray[U8, 4].zero()
+    if x >= @width || y >= @height || !self.is_valid()
+      return out
+    end
+    off = (y.to_usize * @width.to_usize + x.to_usize) * 4
+    out[0] = @pixels[off + 0]
+    out[1] = @pixels[off + 1]
+    out[2] = @pixels[off + 2]
+    out[3] = @pixels[off + 3]
+    out
+  end
+
+  @[nogc]
+  def write_rgba_blended(x: U32, y: U32, r: F32, g: F32, b: F32, a: F32, blend: U8) -> Void
+    if x >= @width || y >= @height || !self.is_valid()
+      return
+    end
+    off = (y.to_usize * @width.to_usize + x.to_usize) * 4
+    cr = f32_clamp(r, 0.0, 1.0)
+    cg = f32_clamp(g, 0.0, 1.0)
+    cb = f32_clamp(b, 0.0, 1.0)
+    ca = f32_clamp(a, 0.0, 1.0)
+
+    if blend == abi.corbel_blend_alpha
+      dr = @pixels[off + 0].to_f32 / 255.0
+      dg = @pixels[off + 1].to_f32 / 255.0
+      db = @pixels[off + 2].to_f32 / 255.0
+      da = @pixels[off + 3].to_f32 / 255.0
+      inv = 1.0 - ca
+      cr = cr * ca + dr * inv
+      cg = cg * ca + dg * inv
+      cb = cb * ca + db * inv
+      ca = f32_clamp(ca + da * inv, 0.0, 1.0)
+    elsif blend == abi.corbel_blend_additive
+      dr = @pixels[off + 0].to_f32 / 255.0
+      dg = @pixels[off + 1].to_f32 / 255.0
+      db = @pixels[off + 2].to_f32 / 255.0
+      cr = f32_clamp(cr + dr, 0.0, 1.0)
+      cg = f32_clamp(cg + dg, 0.0, 1.0)
+      cb = f32_clamp(cb + db, 0.0, 1.0)
+    end
+
+    if @fmt == abi.corbel_fmt_rgba8_srgb
+      @pixels[off + 0] = linear_to_srgb_u8(cr)
+      @pixels[off + 1] = linear_to_srgb_u8(cg)
+      @pixels[off + 2] = linear_to_srgb_u8(cb)
+      @pixels[off + 3] = unorm_to_u8(ca)
+    else
+      @pixels[off + 0] = unorm_to_u8(cr)
+      @pixels[off + 1] = unorm_to_u8(cg)
+      @pixels[off + 2] = unorm_to_u8(cb)
+      @pixels[off + 3] = unorm_to_u8(ca)
+    end
+  end
+end
+
+struct SwTexture2D
+  width: U32
+  height: U32
+  data: Ptr[U8]
+  byte_len: Usize
+  filter: U8
+
+  @[nogc]
+  def fetch_clamped(ix: I32, iy: I32) -> SwVec4
+    if !abi.ptr_is_nonnull[U8](@data) || @width == 0 || @height == 0
+      return SwVec4.new(1.0, 1.0, 1.0, 1.0)
+    end
+    cx = ix
+    cy = iy
+    if cx < 0 cx = 0 end
+    if cy < 0 cy = 0 end
+    if cx >= @width.to_i32 cx = @width.to_i32 - 1 end
+    if cy >= @height.to_i32 cy = @height.to_i32 - 1 end
+    off = (cy.to_usize * @width.to_usize + cx.to_usize) * 4
+    if off + 4 > @byte_len
+      return SwVec4.new(1.0, 0.0, 1.0, 1.0)
+    end
+    inv = 1.0.to_f32 / 255.0.to_f32
+    SwVec4.new(
+      @data[off + 0].to_f32 * inv,
+      @data[off + 1].to_f32 * inv,
+      @data[off + 2].to_f32 * inv,
+      @data[off + 3].to_f32 * inv
+    )
+  end
+
+  @[nogc]
+  def sample(u: F32, v: F32) -> SwVec4
+    if !abi.ptr_is_nonnull[U8](@data) || @width == 0 || @height == 0
+      return SwVec4.new(1.0, 1.0, 1.0, 1.0)
+    end
+    cu = f32_clamp(u, 0.0, 1.0)
+    cv = f32_clamp(v, 0.0, 1.0)
+    if @filter == abi.corbel_sample_nearest
+      ix = (cu * (@width.to_f32 - 1.0) + 0.5).to_i32
+      iy = (cv * (@height.to_f32 - 1.0) + 0.5).to_i32
+      return self.fetch_clamped(ix, iy)
+    end
+    fx = cu * (@width.to_f32 - 1.0)
+    fy = cv * (@height.to_f32 - 1.0)
+    x0 = f32_floor(fx).to_i32
+    y0 = f32_floor(fy).to_i32
+    tx = fx - x0.to_f32
+    ty = fy - y0.to_f32
+    c00 = self.fetch_clamped(x0, y0)
+    c10 = self.fetch_clamped(x0 + 1, y0)
+    c01 = self.fetch_clamped(x0, y0 + 1)
+    c11 = self.fetch_clamped(x0 + 1, y0 + 1)
+    itx = 1.0 - tx
+    ity = 1.0 - ty
+    r = (c00.x * itx + c10.x * tx) * ity + (c01.x * itx + c11.x * tx) * ty
+    g = (c00.y * itx + c10.y * tx) * ity + (c01.y * itx + c11.y * tx) * ty
+    b = (c00.z * itx + c10.z * tx) * ity + (c01.z * itx + c11.z * tx) * ty
+    a = (c00.w * itx + c10.w * tx) * ity + (c01.w * itx + c11.w * tx) * ty
+    SwVec4.new(r, g, b, a)
+  end
+end
+
+struct SwBufBinding
+  data: Ptr[U8]
+  byte_len: Usize
+end
+
+struct SwExecEnv
+  bufs: StaticArray[SwBufBinding, 16]
+  texs: StaticArray[SwTexture2D, 8]
+  params_f: StaticArray[F32, 32]
+  params_u: StaticArray[U32, 32]
+end
+
+struct SwIrContext
+  stage_in_f: StaticArray[F32, 32]
+  stage_in_u: StaticArray[U32, 32]
+  stage_out_f: StaticArray[F32, 32]
+  discarded: U8
+  steps_executed: U32
+end
+
+# Interprets a pre-verified Corbel IR module under a hard runtime fuel limit
+# and bounds checks every buffer and texture access.
+@[nogc]
+def exec_corbel_ir(module: Slice[U8], env: Ptr[SwExecEnv], ctx: Ptr[SwIrContext]) -> I32
+  rep = ir_verify.CorbelIrReport.zero()
+  vrc = ir_verify.verify_corbel_ir(module, &rep)
+  if vrc != abi.corbel_ok
+    return vrc
+  end
+  hdr = ir.ir_read_header(module)
+  regs_f = StaticArray[F32, 64].zero()
+  regs_u = StaticArray[U32, 64].zero()
+  loop_start_pc = StaticArray[U32, 4].zero()
+  loop_rem = StaticArray[U32, 4].zero()
+  loop_depth: Usize = 0
+  ctx.discarded = 0
+  ctx.steps_executed = 0
+
+  pc: U32 = 0
+  while pc < hdr.insn_count
+    ctx.steps_executed += 1
+    if ctx.steps_executed > hdr.loop_fuel
+      return ir.ir_err_fuel_exceeded
+    end
+    ins = ir.ir_read_insn(module, 32 + pc.to_usize * 8)
+    op = ins.op
+    d = ins.dst.to_usize
+    a = ins.a.to_usize
+    b = ins.b.to_usize
+    c = ins.c.to_usize
+
+    if op == ir.ir_nop
+      pc += 1
+    elsif op == ir.ir_mov_f
+      regs_f[d] = regs_f[a]
+      pc += 1
+    elsif op == ir.ir_mov_u
+      regs_u[d] = regs_u[a]
+      pc += 1
+    elsif op == ir.ir_load_const_f
+      regs_f[d] = ir.ir_read_const_f32(module, hdr, ins.imm16)
+      pc += 1
+    elsif op == ir.ir_load_const_u
+      regs_u[d] = ins.imm16.to_u32
+      pc += 1
+    elsif op == ir.ir_load_const_u_hi
+      regs_u[d] = (regs_u[d] & 0xFFFF) | (ins.imm16.to_u32 << 16)
+      pc += 1
+    elsif op == ir.ir_add_f
+      regs_f[d] = regs_f[a] + regs_f[b]
+      pc += 1
+    elsif op == ir.ir_sub_f
+      regs_f[d] = regs_f[a] - regs_f[b]
+      pc += 1
+    elsif op == ir.ir_mul_f
+      regs_f[d] = regs_f[a] * regs_f[b]
+      pc += 1
+    elsif op == ir.ir_div_f
+      denom = regs_f[b]
+      if denom == 0.0
+        regs_f[d] = 0.0
+      else
+        regs_f[d] = regs_f[a] / denom
+      end
+      pc += 1
+    elsif op == ir.ir_fma_f
+      regs_f[d] = regs_f[a] * regs_f[b] + regs_f[c]
+      pc += 1
+    elsif op == ir.ir_min_f
+      regs_f[d] = f32_min(regs_f[a], regs_f[b])
+      pc += 1
+    elsif op == ir.ir_max_f
+      regs_f[d] = f32_max(regs_f[a], regs_f[b])
+      pc += 1
+    elsif op == ir.ir_clamp_f
+      regs_f[d] = f32_clamp(regs_f[a], regs_f[b], regs_f[c])
+      pc += 1
+    elsif op == ir.ir_abs_f
+      regs_f[d] = f32_abs(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_neg_f
+      regs_f[d] = -regs_f[a]
+      pc += 1
+    elsif op == ir.ir_sqrt_f
+      regs_f[d] = f32_sqrt(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_rsqrt_f
+      regs_f[d] = f32_rsqrt(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_floor_f
+      regs_f[d] = f32_floor(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_fract_f
+      regs_f[d] = f32_fract(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_add_u
+      regs_u[d] = regs_u[a] + regs_u[b]
+      pc += 1
+    elsif op == ir.ir_sub_u
+      regs_u[d] = regs_u[a] - regs_u[b]
+      pc += 1
+    elsif op == ir.ir_mul_u
+      regs_u[d] = regs_u[a] * regs_u[b]
+      pc += 1
+    elsif op == ir.ir_and_u
+      regs_u[d] = regs_u[a] & regs_u[b]
+      pc += 1
+    elsif op == ir.ir_or_u
+      regs_u[d] = regs_u[a] | regs_u[b]
+      pc += 1
+    elsif op == ir.ir_xor_u
+      regs_u[d] = regs_u[a] ^ regs_u[b]
+      pc += 1
+    elsif op == ir.ir_shl_u
+      regs_u[d] = regs_u[a] << (regs_u[b] & 31)
+      pc += 1
+    elsif op == ir.ir_shr_u
+      regs_u[d] = regs_u[a] >> (regs_u[b] & 31)
+      pc += 1
+    elsif op == ir.ir_f2u
+      regs_u[d] = regs_f[a].to_u32
+      pc += 1
+    elsif op == ir.ir_u2f
+      regs_f[d] = regs_u[a].to_f32
+      pc += 1
+    elsif op == ir.ir_bitcast_f2u
+      regs_u[d] = abi.pack_f32(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_bitcast_u2f
+      regs_f[d] = abi.unpack_f32(regs_u[a])
+      pc += 1
+    elsif op == ir.ir_cmp_lt_f
+      regs_u[d] = 0
+      if regs_f[a] < regs_f[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_cmp_le_f
+      regs_u[d] = 0
+      if regs_f[a] <= regs_f[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_cmp_gt_f
+      regs_u[d] = 0
+      if regs_f[a] > regs_f[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_cmp_eq_f
+      regs_u[d] = 0
+      if regs_f[a] == regs_f[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_cmp_lt_u
+      regs_u[d] = 0
+      if regs_u[a] < regs_u[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_cmp_eq_u
+      regs_u[d] = 0
+      if regs_u[a] == regs_u[b] regs_u[d] = 1 end
+      pc += 1
+    elsif op == ir.ir_select_f
+      if regs_u[c] != 0
+        regs_f[d] = regs_f[a]
+      else
+        regs_f[d] = regs_f[b]
+      end
+      pc += 1
+    elsif op == ir.ir_select_u
+      if regs_u[c] != 0
+        regs_u[d] = regs_u[a]
+      else
+        regs_u[d] = regs_u[b]
+      end
+      pc += 1
+    elsif op == ir.ir_load_in_f
+      regs_f[d] = ctx.stage_in_f[ins.imm16.to_usize]
+      pc += 1
+    elsif op == ir.ir_load_in_u
+      regs_u[d] = ctx.stage_in_u[ins.imm16.to_usize]
+      pc += 1
+    elsif op == ir.ir_store_out_f
+      ctx.stage_out_f[ins.imm16.to_usize] = regs_f[a]
+      pc += 1
+    elsif op == ir.ir_load_param_f
+      regs_f[d] = env.params_f[ins.imm16.to_usize]
+      pc += 1
+    elsif op == ir.ir_load_param_u
+      regs_u[d] = env.params_u[ins.imm16.to_usize]
+      pc += 1
+    elsif op == ir.ir_load_buf_f
+      bind = env.bufs[ins.flags.to_usize]
+      off = regs_u[a].to_usize * 4
+      if !abi.ptr_is_nonnull[U8](bind.data) || off + 4 > bind.byte_len
+        return abi.corbel_err_bounds
+      end
+      s = abi.make_u8_slice(bind.data, bind.byte_len)
+      regs_f[d] = abi.unpack_f32(binary.get_u32_le(s, off))
+      pc += 1
+    elsif op == ir.ir_load_buf_u
+      bind = env.bufs[ins.flags.to_usize]
+      off = regs_u[a].to_usize * 4
+      if !abi.ptr_is_nonnull[U8](bind.data) || off + 4 > bind.byte_len
+        return abi.corbel_err_bounds
+      end
+      s = abi.make_u8_slice(bind.data, bind.byte_len)
+      regs_u[d] = binary.get_u32_le(s, off)
+      pc += 1
+    elsif op == ir.ir_store_buf_f
+      bind = env.bufs[ins.flags.to_usize]
+      off = regs_u[a].to_usize * 4
+      if !abi.ptr_is_nonnull[U8](bind.data) || off + 4 > bind.byte_len
+        return abi.corbel_err_bounds
+      end
+      s = abi.make_u8_slice(bind.data, bind.byte_len)
+      binary.put_u32_le(s, off, abi.pack_f32(regs_f[b]))
+      pc += 1
+    elsif op == ir.ir_store_buf_u
+      bind = env.bufs[ins.flags.to_usize]
+      off = regs_u[a].to_usize * 4
+      if !abi.ptr_is_nonnull[U8](bind.data) || off + 4 > bind.byte_len
+        return abi.corbel_err_bounds
+      end
+      s = abi.make_u8_slice(bind.data, bind.byte_len)
+      binary.put_u32_le(s, off, regs_u[b])
+      pc += 1
+    elsif op == ir.ir_sample_tex
+      tex = env.texs[ins.flags.to_usize]
+      col = tex.sample(regs_f[a], regs_f[b])
+      regs_f[d + 0] = col.x
+      regs_f[d + 1] = col.y
+      regs_f[d + 2] = col.z
+      regs_f[d + 3] = col.w
+      pc += 1
+    elsif op == ir.ir_loop_begin
+      loop_start_pc[loop_depth] = pc + 1
+      loop_rem[loop_depth] = ins.imm16.to_u32
+      loop_depth += 1
+      pc += 1
+    elsif op == ir.ir_loop_end
+      loop_depth -= 1
+      rem = loop_rem[loop_depth]
+      if rem > 1
+        loop_rem[loop_depth] = rem - 1
+        pc = loop_start_pc[loop_depth]
+        loop_depth += 1
+      else
+        pc += 1
+      end
+    elsif op == ir.ir_discard
+      if regs_u[a] != 0
+        ctx.discarded = 1
+        return abi.corbel_ok
+      end
+      pc += 1
+    elsif op == ir.ir_end
+      return abi.corbel_ok
+    else
+      return ir.ir_err_bad_op
+    end
+  end
+  ir.ir_err_missing_end
+end
+
+@[nogc]
+def edge_fn(ax: F32, ay: F32, bx: F32, by: F32, px: F32, py: F32) -> F32
+  (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+end
+
+struct SwRasterState
+  cull: U8
+  blend: U8
+  depth_test: U8
+  depth_write: U8
+  use_lighting: U8
+  light_dx: F32
+  light_dy: F32
+  light_dz: F32
+  ambient: F32
+  roughness: F32
+  metallic: F32
+end
+
+@[nogc]
+def default_raster_state() -> SwRasterState
+  SwRasterState.new(
+    abi.corbel_cull_none,
+    abi.corbel_blend_none,
+    1,
+    1,
+    0,
+    0.4,
+    0.7,
+    0.58,
+    0.22,
+    0.45,
+    0.0
+  )
+end
+
+# Classic Cook-Torrance microfacet specular + Lambertian diffuse shading
+# (Torrance-Sparrow / Cook-Torrance 1982; Blinn-Phong half-vector 1977).
+@[nogc]
+def shade_cook_torrance(
+  base_r: F32, base_g: F32, base_b: F32,
+  nx_in: F32, ny_in: F32, nz_in: F32,
+  state: SwRasterState
+) -> SwVec4
+  nlen = f32_rsqrt(nx_in * nx_in + ny_in * ny_in + nz_in * nz_in)
+  nx = nx_in * nlen
+  ny = ny_in * nlen
+  nz = nz_in * nlen
+
+  llen = f32_rsqrt(state.light_dx * state.light_dx + state.light_dy * state.light_dy + state.light_dz * state.light_dz)
+  lx = state.light_dx * llen
+  ly = state.light_dy * llen
+  lz = state.light_dz * llen
+
+  vx: F32 = 0.0
+  vy: F32 = 0.0
+  vz: F32 = 1.0
+
+  hx = lx + vx
+  hy = ly + vy
+  hz = lz + vz
+  hlen = f32_rsqrt(hx * hx + hy * hy + hz * hz)
+  hx = hx * hlen
+  hy = hy * hlen
+  hz = hz * hlen
+
+  ndotl = f32_max(nx * lx + ny * ly + nz * lz, 0.0)
+  ndotv = f32_max(nx * vx + ny * vy + nz * vz, 0.001)
+  ndoth = f32_max(nx * hx + ny * hy + nz * hz, 0.0)
+  vdoth = f32_max(vx * hx + vy * hy + vz * hz, 0.0)
+
+  rough = f32_clamp(state.roughness, 0.08, 1.0)
+  a = rough * rough
+  a2 = a * a
+  denom = ndoth * ndoth * (a2 - 1.0) + 1.0
+  pi: F32 = 3.14159265
+  d_ggx = a2 / f32_max(pi * denom * denom, 0.0001)
+
+  k = (rough + 1.0) * (rough + 1.0) / 8.0
+  g_v = ndotv / (ndotv * (1.0 - k) + k)
+  g_l = ndotl / (ndotl * (1.0 - k) + k)
+  g_term = g_v * g_l
+
+  metal = f32_clamp(state.metallic, 0.0, 1.0)
+  f0_r = 0.04 * (1.0 - metal) + base_r * metal
+  f0_g = 0.04 * (1.0 - metal) + base_g * metal
+  f0_b = 0.04 * (1.0 - metal) + base_b * metal
+
+  om = 1.0 - vdoth
+  om2 = om * om
+  om5 = om2 * om2 * om
+  f_r = f0_r + (1.0 - f0_r) * om5
+  f_g = f0_g + (1.0 - f0_g) * om5
+  f_b = f0_b + (1.0 - f0_b) * om5
+
+  spec_scale = (d_ggx * g_term) / f32_max(4.0 * ndotv * ndotl, 0.001)
+  kd = 1.0 - metal
+
+  out_r = base_r * state.ambient + (kd * base_r / pi + f_r * spec_scale) * ndotl * 2.2
+  out_g = base_g * state.ambient + (kd * base_g / pi + f_g * spec_scale) * ndotl * 2.2
+  out_b = base_b * state.ambient + (kd * base_b / pi + f_b * spec_scale) * ndotl * 2.2
+  SwVec4.new(f32_clamp(out_r, 0.0, 1.0), f32_clamp(out_g, 0.0, 1.0), f32_clamp(out_b, 0.0, 1.0), 1.0)
+end
+
+# Rasterizes one triangle in NDC [-1, 1] x [-1, 1], depth [0, 1] using
+# Pineda (1988) half-space edge functions and perspective-correct interpolation.
+@[nogc]
+def raster_triangle_ndc(
+  surf: Ptr[SwSurface],
+  v0: abi.CorbelVertex,
+  v1: abi.CorbelVertex,
+  v2: abi.CorbelVertex,
+  w0_clip: F32,
+  w1_clip: F32,
+  w2_clip: F32,
+  tex: Ptr[SwTexture2D]?,
+  state: SwRasterState
+) -> U64
+  if !surf.is_valid() || w0_clip <= 0.0 || w1_clip <= 0.0 || w2_clip <= 0.0
+    return 0
+  end
+  inv_w0 = 1.0.to_f32 / w0_clip
+  inv_w1 = 1.0.to_f32 / w1_clip
+  inv_w2 = 1.0.to_f32 / w2_clip
+
+  wf = surf.width.to_f32
+  hf = surf.height.to_f32
+  x0 = (v0.px * inv_w0 * 0.5 + 0.5) * wf
+  y0 = (0.5 - v0.py * inv_w0 * 0.5) * hf
+  z0 = v0.pz * inv_w0
+  x1 = (v1.px * inv_w1 * 0.5 + 0.5) * wf
+  y1 = (0.5 - v1.py * inv_w1 * 0.5) * hf
+  z1 = v1.pz * inv_w1
+  x2 = (v2.px * inv_w2 * 0.5 + 0.5) * wf
+  y2 = (0.5 - v2.py * inv_w2 * 0.5) * hf
+  z2 = v2.pz * inv_w2
+
+  area = edge_fn(x0, y0, x1, y1, x2, y2)
+  if f32_abs(area) < 0.0001
+    return 0
+  end
+  if state.cull == abi.corbel_cull_back && area < 0.0
+    return 0
+  end
+  if state.cull == abi.corbel_cull_front && area > 0.0
+    return 0
+  end
+
+  min_x = f32_floor(f32_min(x0, f32_min(x1, x2))).to_i32
+  max_x = (f32_floor(f32_max(x0, f32_max(x1, x2))) + 1.0).to_i32
+  min_y = f32_floor(f32_min(y0, f32_min(y1, y2))).to_i32
+  max_y = (f32_floor(f32_max(y0, f32_max(y1, y2))) + 1.0).to_i32
+
+  if min_x < 0 min_x = 0 end
+  if min_y < 0 min_y = 0 end
+  if max_x >= surf.width.to_i32 max_x = surf.width.to_i32 - 1 end
+  if max_y >= surf.height.to_i32 max_y = surf.height.to_i32 - 1 end
+
+  inv_area = 1.0.to_f32 / area
+  sign: F32 = 1.0
+  if area < 0.0
+    sign = -1.0
+  end
+  pixels_written: U64 = 0
+
+  py_i = min_y
+  while py_i <= max_y
+    py = py_i.to_f32 + 0.5
+    px_i = min_x
+    while px_i <= max_x
+      px = px_i.to_f32 + 0.5
+      e0 = edge_fn(x1, y1, x2, y2, px, py) * sign
+      e1 = edge_fn(x2, y2, x0, y0, px, py) * sign
+      e2 = edge_fn(x0, y0, x1, y1, px, py) * sign
+      if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0
+        b0 = (e0 * sign) * inv_area
+        b1 = (e1 * sign) * inv_area
+        b2 = (e2 * sign) * inv_area
+        z = b0 * z0 + b1 * z1 + b2 * z2
+        if z >= 0.0 && z <= 1.0
+          d_idx = py_i.to_usize * surf.width.to_usize + px_i.to_usize
+          pass_z = true
+          if state.depth_test != 0 && abi.ptr_is_nonnull[F32](surf.depth) && d_idx < surf.depth_count
+            if z > surf.depth[d_idx]
+              pass_z = false
+            end
+          end
+          if pass_z
+            if state.depth_write != 0 && abi.ptr_is_nonnull[F32](surf.depth) && d_idx < surf.depth_count
+              surf.depth[d_idx] = z
+            end
+            interp_inv_w = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2
+            w_rec = 1.0.to_f32 / f32_max(interp_inv_w, 0.000001)
+            r = (b0 * v0.r * inv_w0 + b1 * v1.r * inv_w1 + b2 * v2.r * inv_w2) * w_rec
+            g = (b0 * v0.g * inv_w0 + b1 * v1.g * inv_w1 + b2 * v2.g * inv_w2) * w_rec
+            b = (b0 * v0.b * inv_w0 + b1 * v1.b * inv_w1 + b2 * v2.b * inv_w2) * w_rec
+            a = (b0 * v0.a * inv_w0 + b1 * v1.a * inv_w1 + b2 * v2.a * inv_w2) * w_rec
+            if tex != nil
+              u = (b0 * v0.u * inv_w0 + b1 * v1.u * inv_w1 + b2 * v2.u * inv_w2) * w_rec
+              v = (b0 * v0.v * inv_w0 + b1 * v1.v * inv_w1 + b2 * v2.v * inv_w2) * w_rec
+              tc = tex.sample(u, v)
+              r = r * tc.x
+              g = g * tc.y
+              b = b * tc.z
+              a = a * tc.w
+            end
+            if state.use_lighting != 0
+              nx = (b0 * v0.nx * inv_w0 + b1 * v1.nx * inv_w1 + b2 * v2.nx * inv_w2) * w_rec
+              ny = (b0 * v0.ny * inv_w0 + b1 * v1.ny * inv_w1 + b2 * v2.ny * inv_w2) * w_rec
+              nz = (b0 * v0.nz * inv_w0 + b1 * v1.nz * inv_w1 + b2 * v2.nz * inv_w2) * w_rec
+              lit = shade_cook_torrance(r, g, b, nx, ny, nz, state)
+              r = lit.x
+              g = lit.y
+              b = lit.z
+            end
+            surf.write_rgba_blended(px_i.to_u32, py_i.to_u32, r, g, b, a, state.blend)
+            pixels_written += 1
+          end
+        end
+      end
+      px_i += 1
+    end
+    py_i += 1
+  end
+  pixels_written
+end
+
+@[nogc]
+def dispatch_compute_sw(
+  cs_module: Slice[U8],
+  env: Ptr[SwExecEnv],
+  gx: U32,
+  gy: U32,
+  gz: U32
+) -> I32
+  rep = ir_verify.CorbelIrReport.zero()
+  rc = ir_verify.verify_corbel_ir(cs_module, &rep)
+  if rc != abi.corbel_ok
+    return rc
+  end
+  if rep.stage != ir.ir_stage_compute
+    return ir.ir_err_bad_stage
+  end
+  ctx = SwIrContext.zero()
+  z: U32 = 0
+  while z < gz
+    y: U32 = 0
+    while y < gy
+      x: U32 = 0
+      while x < gx
+        ctx.stage_in_u[0] = x
+        ctx.stage_in_u[1] = y
+        ctx.stage_in_u[2] = z
+        erc = exec_corbel_ir(cs_module, env, &ctx)
+        if erc != abi.corbel_ok
+          return erc
+        end
+        x += 1
+      end
+      y += 1
+    end
+    z += 1
+  end
+  abi.corbel_ok
+end
+
+struct SwDevice
+  table: Ptr[abi.CorbelResourceTable]
+  buf_ptrs: StaticArray[Ptr[U8], 128]
+  tex_surfs: StaticArray[SwSurface, 128]
+  pipe_cs: StaticArray[Slice[U8], 128]
+  raster_state: SwRasterState
+end
+
+@[nogc]
+def execute_corbel_tape_sw(tape: Slice[U8], dev: Ptr[SwDevice], out_report: Ptr[abi.CorbelTapeReport]?) -> I32
+  rep = abi.CorbelTapeReport.zero()
+  vrc = abi.verify_corbel_tape(tape, dev.table, &rep)
+  if vrc != abi.corbel_ok
+    return vrc
+  end
+  hdr = abi.read_header_at(tape)
+  data_off = abi.tape_data_offset(hdr)
+  active_color_slot: U32 = 0
+  active_depth_slot: U32 = 0
+  has_depth_target = false
+  active_pipe_slot: U32 = 0
+
+  i: U32 = 0
+  while i < hdr.cmd_count
+    cmd = abi.read_cmd_at(tape, 32 + i.to_usize * 32)
+    if cmd.opcode == abi.corbel_cmd_begin_pass
+      active_color_slot = cmd.arg0
+      has_depth_target = (cmd.flags & 1) != 0
+      if has_depth_target
+        active_depth_slot = cmd.arg2
+      end
+    elsif cmd.opcode == abi.corbel_cmd_clear_color
+      s = &dev.tex_surfs[cmd.arg0.to_usize]
+      s.clear_color(abi.unpack_f32(cmd.arg2), abi.unpack_f32(cmd.arg3), abi.unpack_f32(cmd.arg4), abi.unpack_f32(cmd.arg5))
+    elsif cmd.opcode == abi.corbel_cmd_clear_depth
+      s = &dev.tex_surfs[cmd.arg0.to_usize]
+      s.clear_depth(abi.unpack_f32(cmd.arg2))
+    elsif cmd.opcode == abi.corbel_cmd_bind_pipe
+      active_pipe_slot = cmd.arg0
+    elsif cmd.opcode == abi.corbel_cmd_draw_non_indexed
+      vptr = dev.buf_ptrs[cmd.arg0.to_usize]
+      if !abi.ptr_is_nonnull[U8](vptr)
+        return abi.corbel_err_bad_handle
+      end
+      verts = bitcast[Ptr[abi.CorbelVertex]](&vptr[cmd.arg2.to_usize])
+      vcount = cmd.arg3
+      pd = dev.table.pipes[active_pipe_slot.to_usize]
+      st = dev.raster_state
+      st.cull = pd.cull
+      st.blend = pd.blend
+      st.depth_test = pd.depth_test
+      st.depth_write = pd.depth_write
+      tex_ptr: Ptr[SwTexture2D]? = nil
+      tmp_tex = SwTexture2D.zero()
+      if (cmd.flags & 1) != 0
+        ts = dev.tex_surfs[cmd.arg4.to_usize]
+        tmp_tex = SwTexture2D.new(ts.width, ts.height, ts.pixels, ts.pixel_bytes, abi.corbel_sample_bilinear)
+        tex_ptr = &tmp_tex
+      end
+      surf = &dev.tex_surfs[active_color_slot.to_usize]
+      if has_depth_target && abi.ptr_is_nonnull[F32](dev.tex_surfs[active_depth_slot.to_usize].depth)
+        surf.depth = dev.tex_surfs[active_depth_slot.to_usize].depth
+        surf.depth_count = dev.tex_surfs[active_depth_slot.to_usize].depth_count
+      end
+      v: U32 = 0
+      while v + 2 < vcount
+        raster_triangle_ndc(surf, verts[v.to_usize], verts[v.to_usize + 1], verts[v.to_usize + 2], 1.0, 1.0, 1.0, tex_ptr, st)
+        v += 3
+      end
+    elsif cmd.opcode == abi.corbel_cmd_dispatch
+      cs = dev.pipe_cs[active_pipe_slot.to_usize]
+      env = SwExecEnv.zero()
+      if cmd.aux16 > 0
+        bslot = cmd.arg3.to_usize
+        env.bufs[0] = SwBufBinding.new(dev.buf_ptrs[bslot], dev.table.bufs[bslot].byte_len.to_usize)
+      end
+      erc = dispatch_compute_sw(cs, &env, cmd.arg0, cmd.arg1, cmd.arg2)
+      if erc != abi.corbel_ok
+        return erc
+      end
+    elsif cmd.opcode == abi.corbel_cmd_copy_buf
+      p = data_off + cmd.arg0.to_usize
+      src_slot = binary.get_u32_le(tape, p + 0).to_usize
+      src_off = binary.get_u32_le(tape, p + 8).to_usize
+      dst_slot = binary.get_u32_le(tape, p + 12).to_usize
+      dst_off = binary.get_u32_le(tape, p + 16).to_usize
+      blen = binary.get_u32_le(tape, p + 20).to_usize
+      src_p = dev.buf_ptrs[src_slot]
+      dst_p = dev.buf_ptrs[dst_slot]
+      if !abi.ptr_is_nonnull[U8](src_p) || !abi.ptr_is_nonnull[U8](dst_p)
+        return abi.corbel_err_bad_handle
+      end
+      b: Usize = 0
+      while b < blen
+        dst_p[dst_off + b] = src_p[src_off + b]
+        b += 1
+      end
+    elsif cmd.opcode == abi.corbel_cmd_copy_tex_to_buf
+      ts = dev.tex_surfs[cmd.arg0.to_usize]
+      dst_p = dev.buf_ptrs[cmd.arg2.to_usize]
+      dst_off = cmd.arg4.to_usize
+      if !ts.is_valid() || !abi.ptr_is_nonnull[U8](dst_p)
+        return abi.corbel_err_bad_handle
+      end
+      nbytes = ts.width.to_usize * ts.height.to_usize * 4
+      b: Usize = 0
+      while b < nbytes
+        dst_p[dst_off + b] = ts.pixels[b]
+        b += 1
+      end
+    end
+    i += 1
+  end
+
+  if out_report != nil
+    out_report[0] = rep
+  end
+  abi.corbel_ok
+end

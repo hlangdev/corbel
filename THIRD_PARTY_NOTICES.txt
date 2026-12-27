@@ -1,0 +1,22 @@
+Corbel Third-Party Notices
+==========================
+
+Corbel is licensed under the BSD 3-Clause License (see LICENSE).
+
+1. BLAKE3 Cryptographic Hash Specification
+   - Specification authors: Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves,
+     and Zooko Wilcox-O'Hearn (2020).
+   - Reference specification / license: CC0 1.0 Universal / Apache-2.0.
+   - Implementation in src/blake3.hln is pure H written by buntatoes (reused
+     from buntatoes's hv-lang/runtime/hv_blake3.hln under Apache-2.0 / BSD-3-Clause
+     dual authorship by the sole copyright holder).
+
+2. Linux Kernel amdgpu UAPI ABI Definitions
+   - Constants and struct layouts in src/amdgpu/drm_uapi.hln reflect the public
+     Linux kernel userspace ABI defined in <drm/amdgpu_drm.h> (kernel UAPI
+     carveout, Linux-syscall-note). No kernel source code is copied or linked.
+
+3. AMD RDNA 3 (gfx1100) Architecture Reference
+   - Instruction and PM4 packet encodings in src/amdgpu/isa_rdna3.hln and
+     src/amdgpu/pm4_gfx11.hln are clean-room H encoders implemented against
+     publicly documented RDNA 3 instruction bitfield specifications.

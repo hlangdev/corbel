@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "std/binary" as binary
+import "abi" as abi
+import "ir" as ir
+import "backend_sw" as sw
+
+def test_sw_math_and_depth_raster() -> Void
+  t.assert(sw.f32_abs(sw.f32_sqrt(9.0) - 3.0) < 0.001, "sqrt 9")
+  t.assert(sw.f32_abs(sw.f32_rsqrt(4.0) - 0.5) < 0.001, "rsqrt 4")
+  t.assert(sw.f32_floor(-1.2) == -2.0, "floor -1.2")
+
+  pixels = StaticArray[U8, 16384].zero()
+  depth = StaticArray[F32, 4096].zero()
+  surf = sw.SwSurface.new(64, 64, abi.corbel_fmt_rgba8_unorm, &pixels[0], 16384, &depth[0], 4096)
+
+  table = abi.CorbelResourceTable.zero()
+  ctex = table.register_tex(0, 64, 64, abi.corbel_fmt_rgba8_unorm, abi.corbel_tex_color_target)
+  dtex = table.register_tex(1, 64, 64, abi.corbel_fmt_d32f, abi.corbel_tex_depth_target)
+  vbuf = table.register_buf(0, 48 * 6, abi.corbel_usage_vertex)
+  pipe = table.register_pipe(0, abi.corbel_pipe_graphics, abi.corbel_blend_none, abi.corbel_cull_none, 1, 1)
+
+  ordered = StaticArray[abi.CorbelVertex, 6].zero()
+  # Front red triangle drawn first (z = 0.3).
+  ordered[0] = abi.CorbelVertex.new(-0.4, -0.4, 0.3, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+  ordered[1] = abi.CorbelVertex.new( 0.4, -0.4, 0.3, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+  ordered[2] = abi.CorbelVertex.new( 0.0,  0.4, 0.3, 0.0, 0.0, 1.0, 0.5, 1.0, 1.0, 0.0, 0.0, 1.0)
+  # Back blue triangle drawn second (z = 0.7).
+  ordered[3] = abi.CorbelVertex.new(-0.8, -0.8, 0.7, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+  ordered[4] = abi.CorbelVertex.new( 0.8, -0.8, 0.7, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+  ordered[5] = abi.CorbelVertex.new( 0.0,  0.8, 0.7, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0)
+
+  tape_raw = StaticArray[U8, 2048].zero()
+  tw = abi.CorbelTapeWriter.zero()
+  t.assert(tw.init(tape_raw.as_slice, 16) == abi.corbel_ok, "tw init")
+  t.assert(tw.push_begin_pass(0, ctex, dtex, true) == abi.corbel_ok, "begin pass")
+  t.assert(tw.push_clear_color(0, ctex, 0.0, 0.0, 0.0, 1.0) == abi.corbel_ok, "clear color")
+  t.assert(tw.push_clear_depth(0, dtex, 1.0) == abi.corbel_ok, "clear depth")
+  t.assert(tw.push_bind_pipe(0, pipe) == abi.corbel_ok, "bind pipe")
+  t.assert(tw.push_draw_non_indexed(0, vbuf, 0, 6, ctex, false) == abi.corbel_ok, "draw 6")
+  t.assert(tw.push_end_pass(0) == abi.corbel_ok, "end pass")
+  tlen = tw.finalize()
+  t.assert(tlen > 64, "tape len")
+
+  dev = sw.SwDevice.zero()
+  dev.table = &table
+  dev.buf_ptrs[0] = bitcast[Ptr[U8]](&ordered[0])
+  dev.tex_surfs[0] = surf
+  dev.tex_surfs[1] = surf
+  dev.raster_state = sw.default_raster_state()
+
+  rep = abi.CorbelTapeReport.zero()
+  t.assert(sw.execute_corbel_tape_sw(tape_raw.as_slice.slice(0, tlen.to_usize), &dev, &rep) == abi.corbel_ok, "exec tape")
+
+  center = surf.read_rgba8(32, 32)
+  t.assert(center[0] == 255 && center[2] == 0 && center[3] == 255, "center stays red")
+  edge = surf.read_rgba8(18, 48)
+  t.assert(edge[2] == 255 && edge[0] == 0, "edge is blue")
+  corner = surf.read_rgba8(0, 0)
+  t.assert(corner[0] == 0 && corner[1] == 0 && corner[2] == 0 && corner[3] == 255, "corner stays black")
+end
+
+def test_sw_compute_ir() -> Void
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 8, 1, 0, 128)
+  b.set_workgroup(4, 1, 1)
+  k2 = b.add_const_f32(2.0).to_u16
+  k3 = b.add_const_f32(3.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k2)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k3)
+  b.emit(ir.ir_fma_f, 4, 1, 2, 3, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 4, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  cs_buf = StaticArray[U8, 1024].zero()
+  cslen = b.finalize(cs_buf.as_slice, nil)
+  t.assert(cslen > 64, "cs len")
+
+  data = StaticArray[U8, 16].zero()
+  binary.put_u32_le(data.as_slice, 0, abi.pack_f32(1.0))
+  binary.put_u32_le(data.as_slice, 4, abi.pack_f32(2.0))
+  binary.put_u32_le(data.as_slice, 8, abi.pack_f32(3.0))
+  binary.put_u32_le(data.as_slice, 12, abi.pack_f32(4.0))
+
+  env = sw.SwExecEnv.zero()
+  env.bufs[0] = sw.SwBufBinding.new(&data[0], 16)
+  t.assert(sw.dispatch_compute_sw(cs_buf.as_slice.slice(0, cslen.to_usize), &env, 4, 1, 1) == abi.corbel_ok, "dispatch ok")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 0)) - 5.0) < 0.001, "out[0] == 5")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 4)) - 7.0) < 0.001, "out[1] == 7")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 8)) - 9.0) < 0.001, "out[2] == 9")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 12)) - 11.0) < 0.001, "out[3] == 11")
+end

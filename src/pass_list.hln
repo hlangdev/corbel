@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Order-preserving pass list with explicit read/write resource masks,
+# sequential hazard barrier generation, and per-frame budget checks.
+
+import "abi" as abi
+
+const max_passes: U32 = 64
+
+const pass_kind_graphics: U8 = 1
+const pass_kind_compute: U8 = 2
+const pass_kind_transfer: U8 = 3
+
+const sync_none: U32 = 0
+const sync_raw: U32 = 1
+const sync_war: U32 = 2
+const sync_waw: U32 = 4
+
+@[repr(C)]
+struct ResourceMask
+  lo: U64
+  hi: U64
+
+  @[nogc]
+  mut def set_slot(slot: U32) -> Void
+    if slot < 64
+      @lo = @lo | ((1.to_u64) << slot.to_u64)
+    elsif slot < 128
+      @hi = @hi | ((1.to_u64) << (slot - 64).to_u64)
+    end
+  end
+
+  @[nogc]
+  def intersects(other: ResourceMask) -> Bool
+    (@lo & other.lo) != 0 || (@hi & other.hi) != 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @lo == 0 && @hi == 0
+  end
+end
+
+@[repr(C)]
+struct PassEntry
+  id: U16
+  kind: U8
+  flags: U8
+  width: U32
+  height: U32
+  read_bufs: ResourceMask
+  write_bufs: ResourceMask
+  read_texs: ResourceMask
+  write_texs: ResourceMask
+  draw_budget: U32
+  dispatch_budget: U32
+  vram_bytes: U64
+  sync_before_kind: U32
+  sync_before_src_pass: I32
+end
+
+struct PassBudget
+  max_draws: U32
+  max_dispatches: U32
+  max_vram_bytes: U64
+end
+
+struct PassList
+  passes: StaticArray[PassEntry, 64]
+  count: U32
+  total_draws: U32
+  total_dispatches: U32
+  total_vram_bytes: U64
+  sync_count: U32
+
+  @[nogc]
+  mut def reset() -> Void
+    @count = 0
+    @total_draws = 0
+    @total_dispatches = 0
+    @total_vram_bytes = 0
+    @sync_count = 0
+  end
+
+  @[nogc]
+  mut def add_pass(entry: PassEntry) -> I32
+    if @count >= max_passes
+      return abi.corbel_err_full
+    end
+    if entry.kind != pass_kind_graphics && entry.kind != pass_kind_compute && entry.kind != pass_kind_transfer
+      return abi.corbel_err_invalid_arg
+    end
+    idx = @count.to_usize
+    e = entry
+    e.id = @count.to_u16
+    e.sync_before_kind = sync_none
+    e.sync_before_src_pass = -1
+    @passes[idx] = e
+    @count += 1
+    idx.to_i32
+  end
+
+  # Computes sequential hazard sync points (RAW/WAR/WAW) in pass order and
+  # validates aggregate draw, dispatch, and VRAM budgets.
+  @[nogc]
+  mut def finalize(budget: PassBudget) -> I32
+    @total_draws = 0
+    @total_dispatches = 0
+    @total_vram_bytes = 0
+    @sync_count = 0
+
+    i: U32 = 0
+    while i < @count
+      cur = @passes[i.to_usize]
+      @total_draws += cur.draw_budget
+      @total_dispatches += cur.dispatch_budget
+      @total_vram_bytes += cur.vram_bytes
+
+      if @total_draws > budget.max_draws || @total_dispatches > budget.max_dispatches || @total_vram_bytes > budget.max_vram_bytes
+        return abi.corbel_err_budget
+      end
+
+      flags: U32 = sync_none
+      last_src: I32 = -1
+      j: U32 = 0
+      while j < i
+        prev = @passes[j.to_usize]
+        raw_hit = prev.write_bufs.intersects(cur.read_bufs) || prev.write_texs.intersects(cur.read_texs)
+        war_hit = prev.read_bufs.intersects(cur.write_bufs) || prev.read_texs.intersects(cur.write_texs)
+        waw_hit = prev.write_bufs.intersects(cur.write_bufs) || prev.write_texs.intersects(cur.write_texs)
+        if raw_hit
+          flags = flags | sync_raw
+          last_src = j.to_i32
+        end
+        if war_hit
+          flags = flags | sync_war
+          last_src = j.to_i32
+        end
+        if waw_hit
+          flags = flags | sync_waw
+          last_src = j.to_i32
+        end
+        j += 1
+      end
+      @passes[i.to_usize].sync_before_kind = flags
+      @passes[i.to_usize].sync_before_src_pass = last_src
+      if flags != sync_none
+        @sync_count += 1
+      end
+      i += 1
+    end
+    abi.corbel_ok
+  end
+end

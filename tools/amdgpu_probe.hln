@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unprivileged /dev/dri/renderD128 probe for Corbel.
+# Read-only by default; set CORBEL_PROBE_SUBMIT=1 to run a safe PM4
+# NOP + COPY_DATA IB writing a 32-bit sentinel into a freshly allocated GTT BO.
+
+import "abi" as abi
+import "amdgpu/drm_uapi" as uapi
+import "amdgpu/pm4_gfx11" as pm4
+import "amdgpu/backend_amdgpu" as ag
+
+extern "C" def sys_write(fd: I32, buf: Ptr[U8], len: Usize) -> I64 = "write"
+extern "C" def sys_read(fd: I32, buf: Ptr[U8], len: Usize) -> I64 = "read"
+
+@[nogc]
+def cstr_len(s: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while s[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
+def write_cstr(s: Ptr[U8]) -> Void
+  sys_write(1, s, cstr_len(s))
+end
+
+@[nogc]
+def write_u64(v_in: U64) -> Void
+  buf = StaticArray[U8, 24].zero()
+  if v_in == 0
+    buf[0] = 48
+    sys_write(1, &buf[0], 1)
+    return
+  end
+  v = v_in
+  pos: Usize = 24
+  while v > 0 && pos > 0
+    pos -= 1
+    buf[pos] = (48 + (v % 10)).to_u8
+    v = v / 10
+  end
+  sys_write(1, &buf[pos], 24 - pos)
+end
+
+@[nogc]
+def write_hex32(v_in: U32) -> Void
+  hex = "0123456789abcdef"
+  buf = StaticArray[U8, 10].zero()
+  buf[0] = 48
+  buf[1] = 120
+  v = v_in
+  i: Usize = 8
+  while i > 0
+    i -= 1
+    buf[2 + i] = hex[(v & 0xF).to_usize]
+    v = v >> 4
+  end
+  sys_write(1, &buf[0], 10)
+end
+
+@[nogc]
+def print_kv_u64(k: Ptr[U8], v: U64) -> Void
+  write_cstr(k)
+  write_u64(v)
+  write_cstr("\n")
+end
+
+@[nogc]
+def print_kv_hex(k: Ptr[U8], v: U32) -> Void
+  write_cstr(k)
+  write_hex32(v)
+  write_cstr("\n")
+end
+
+@[nogc]
+def has_submit_flag() -> Bool
+  fd = uapi.sys_open("/proc/self/cmdline", 0, 0)
+  if fd < 0
+    return false
+  end
+  buf = StaticArray[U8, 512].zero()
+  n = sys_read(fd, &buf[0], 512)
+  uapi.sys_close(fd)
+  if n <= 0
+    return false
+  end
+  # Match NUL-separated "--submit" token in cmdline.
+  target = "--submit"
+  i: I64 = 0
+  while i < n
+    if buf[i.to_usize] == 45 && i + 8 < n
+      j: Usize = 0
+      matched = true
+      while j < 8
+        if buf[i.to_usize + j] != target[j]
+          matched = false
+        end
+        j += 1
+      end
+      if matched && buf[i.to_usize + 8] == 0
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def main() -> I32
+  do_submit = has_submit_flag()
+
+  dev = ag.AmdgpuDevice.zero()
+  dev.fd = -1
+  rc = ag.open_render_node(&dev)
+  if rc != abi.corbel_ok
+    write_cstr("corbel-amdgpu-probe: open/info failed\n")
+    return 1
+  end
+
+  print_kv_hex("device_id=", dev.info.device_id)
+  print_kv_u64("family=", dev.info.family.to_u64)
+  print_kv_u64("cu_active=", dev.info.cu_active.to_u64)
+  print_kv_u64("rb_pipes=", dev.info.rb_pipes.to_u64)
+  write_cstr("gfx_ip=")
+  write_u64(dev.info.gfx_ip_major.to_u64)
+  write_cstr(".")
+  write_u64(dev.info.gfx_ip_minor.to_u64)
+  write_cstr("\n")
+  write_cstr("compute_ip=")
+  write_u64(dev.info.compute_ip_major.to_u64)
+  write_cstr(".")
+  write_u64(dev.info.compute_ip_minor.to_u64)
+  write_cstr("\n")
+  print_kv_hex("compute_rings=", dev.info.compute_rings)
+  print_kv_u64("vram_mib=", dev.info.vram_total_bytes / (1024 * 1024))
+  print_kv_u64("gtt_mib=", dev.info.gtt_total_bytes / (1024 * 1024))
+
+  if !do_submit
+    ag.close_device(&dev)
+    return 0
+  end
+
+  if ag.reserve_vmid(&dev) != abi.corbel_ok
+    write_cstr("reserve_vmid failed\n")
+    ag.close_device(&dev)
+    return 2
+  end
+
+  ib_bo = ag.AmdgpuBo.zero()
+  dst_bo = ag.AmdgpuBo.zero()
+  if ag.alloc_gtt_bo(&dev, 4096, &ib_bo) != abi.corbel_ok
+    write_cstr("alloc ib_bo failed\n")
+    ag.close_device(&dev)
+    return 3
+  end
+  if ag.alloc_gtt_bo(&dev, 4096, &dst_bo) != abi.corbel_ok
+    write_cstr("alloc dst_bo failed\n")
+    ag.free_bo(&dev, &ib_bo)
+    ag.close_device(&dev)
+    return 4
+  end
+
+  dst_words = bitcast[Ptr[U32]](dst_bo.cpu_ptr)
+  dst_words[0] = 0xDEADBEEF
+
+  b = pm4.Pm4Builder.new(bitcast[Ptr[U32]](ib_bo.cpu_ptr), 1024, 0)
+  sentinel: U32 = 0xC0BBE101
+  b.emit_nop(1)
+  b.emit_copy_data_imm32(dst_bo.gpu_va, sentinel)
+  b.pad_to_8dw()
+
+  src = ag.submit_ib_and_wait(&dev, &ib_bo, b.len_dw, dst_bo.handle, 2000)
+  got = dst_words[0]
+  if src != abi.corbel_ok
+    write_cstr("submit_rc=err\n")
+  else
+    write_cstr("submit_rc=0\n")
+  end
+  print_kv_hex("sentinel_got=", got)
+
+  ag.free_bo(&dev, &dst_bo)
+  ag.free_bo(&dev, &ib_bo)
+  ag.close_device(&dev)
+
+  if src != abi.corbel_ok || got != sentinel
+    return 5
+  end
+  0
+end

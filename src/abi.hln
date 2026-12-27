@@ -1,0 +1,881 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Corbel command tape ABI ("CRBL" v1), resource handles, uncompressed texture
+# formats, tape writer, and single-pass O(N) @[nogc] verifier.
+
+import "std/binary" as binary
+import "blake3" as blake3
+
+const corbel_magic: U32 = 0x4C425243
+const corbel_abi_version: U16 = 1
+const corbel_seal_bytes: Usize = 32
+const corbel_max_slots: U32 = 128
+
+const corbel_ok: I32 = 0
+const corbel_err_truncated: I32 = -1
+const corbel_err_bad_magic: I32 = -2
+const corbel_err_bad_version: I32 = -3
+const corbel_err_bad_seal: I32 = -4
+const corbel_err_bad_opcode: I32 = -5
+const corbel_err_bad_handle: I32 = -6
+const corbel_err_bounds: I32 = -7
+const corbel_err_pass_state: I32 = -8
+const corbel_err_full: I32 = -9
+const corbel_err_bad_format: I32 = -10
+const corbel_err_budget: I32 = -11
+const corbel_err_bad_pipeline: I32 = -12
+const corbel_err_no_device: I32 = -13
+const corbel_err_gpu_reset: I32 = -14
+const corbel_err_timeout: I32 = -15
+const corbel_err_invalid_arg: I32 = -16
+
+const corbel_fmt_rgba8_unorm: U32 = 1
+const corbel_fmt_rgba8_srgb: U32 = 2
+const corbel_fmt_rgba16f: U32 = 3
+const corbel_fmt_rg11b10f: U32 = 4
+const corbel_fmt_r32f: U32 = 5
+const corbel_fmt_d32f: U32 = 6
+
+const corbel_cmd_nop: U16 = 0
+const corbel_cmd_begin_pass: U16 = 1
+const corbel_cmd_end_pass: U16 = 2
+const corbel_cmd_clear_color: U16 = 3
+const corbel_cmd_clear_depth: U16 = 4
+const corbel_cmd_bind_pipe: U16 = 5
+const corbel_cmd_draw_indexed: U16 = 6
+const corbel_cmd_draw_non_indexed: U16 = 7
+const corbel_cmd_dispatch: U16 = 8
+const corbel_cmd_copy_buf: U16 = 9
+const corbel_cmd_copy_tex_to_buf: U16 = 10
+const corbel_cmd_set_viewport: U16 = 11
+const corbel_cmd_set_scissor: U16 = 12
+const corbel_cmd_barrier: U16 = 13
+
+const corbel_pipe_graphics: U8 = 1
+const corbel_pipe_compute: U8 = 2
+
+const corbel_usage_vertex: U32 = 1
+const corbel_usage_index: U32 = 2
+const corbel_usage_storage: U32 = 4
+const corbel_usage_uniform: U32 = 8
+const corbel_usage_transfer: U32 = 16
+
+const corbel_tex_color_target: U32 = 1
+const corbel_tex_depth_target: U32 = 2
+const corbel_tex_sampled: U32 = 4
+const corbel_tex_transfer: U32 = 8
+
+const corbel_blend_none: U8 = 0
+const corbel_blend_alpha: U8 = 1
+const corbel_blend_additive: U8 = 2
+
+const corbel_cull_none: U8 = 0
+const corbel_cull_back: U8 = 1
+const corbel_cull_front: U8 = 2
+
+const corbel_sample_nearest: U8 = 0
+const corbel_sample_bilinear: U8 = 1
+
+@[nogc]
+def magic_crbl() -> U32
+  corbel_magic
+end
+
+@[nogc]
+def abi_version() -> U16
+  corbel_abi_version
+end
+
+@[nogc]
+def seal_size() -> Usize
+  corbel_seal_bytes
+end
+
+@[nogc]
+def max_resource_slots() -> U32
+  corbel_max_slots
+end
+
+@[nogc]
+def format_bytes_per_pixel(fmt: U32) -> U32
+  if fmt == corbel_fmt_rgba8_unorm || fmt == corbel_fmt_rgba8_srgb || fmt == corbel_fmt_rg11b10f || fmt == corbel_fmt_r32f || fmt == corbel_fmt_d32f
+    return 4
+  end
+  if fmt == corbel_fmt_rgba16f
+    return 8
+  end
+  0
+end
+
+@[nogc]
+def format_is_valid(fmt: U32) -> Bool
+  format_bytes_per_pixel(fmt) != 0
+end
+
+@[nogc]
+def format_is_depth(fmt: U32) -> Bool
+  fmt == corbel_fmt_d32f
+end
+
+@[repr(C)]
+struct CorbelHeader
+  magic: U32
+  version: U16
+  flags: U16
+  cmd_count: U32
+  data_bytes: U32
+  pass_count: U32
+  reserved0: U32
+  reserved1: U32
+  reserved2: U32
+end
+
+static_assert(sizeof[CorbelHeader]() == 32, "CorbelHeader must be 32 bytes")
+
+@[repr(C)]
+struct CorbelCmd
+  opcode: U16
+  flags: U16
+  pass_index: U16
+  aux16: U16
+  arg0: U32
+  arg1: U32
+  arg2: U32
+  arg3: U32
+  arg4: U32
+  arg5: U32
+end
+
+static_assert(sizeof[CorbelCmd]() == 32, "CorbelCmd must be 32 bytes")
+
+@[repr(C)]
+struct CorbelBufId
+  slot: U32
+  gen: U32
+end
+
+static_assert(sizeof[CorbelBufId]() == 8, "CorbelBufId must be 8 bytes")
+
+@[repr(C)]
+struct CorbelTexId
+  slot: U32
+  gen: U32
+end
+
+static_assert(sizeof[CorbelTexId]() == 8, "CorbelTexId must be 8 bytes")
+
+@[repr(C)]
+struct CorbelPipeId
+  slot: U32
+  gen: U32
+end
+
+static_assert(sizeof[CorbelPipeId]() == 8, "CorbelPipeId must be 8 bytes")
+
+@[repr(C)]
+struct CorbelFenceVal
+  value: U64
+end
+
+static_assert(sizeof[CorbelFenceVal]() == 8, "CorbelFenceVal must be 8 bytes")
+
+@[repr(C)]
+struct CorbelBufSlice
+  buf_slot: U32
+  buf_gen: U32
+  offset: U32
+  len: U32
+end
+
+static_assert(sizeof[CorbelBufSlice]() == 16, "CorbelBufSlice must be 16 bytes")
+
+@[repr(C)]
+struct CorbelVertex
+  px: F32
+  py: F32
+  pz: F32
+  nx: F32
+  ny: F32
+  nz: F32
+  u: F32
+  v: F32
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+
+static_assert(sizeof[CorbelVertex]() == 48, "CorbelVertex must be 48 bytes")
+
+@[repr(C)]
+struct CorbelBufDesc
+  byte_len: U32
+  usage: U32
+  gen: U32
+  alive: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+static_assert(sizeof[CorbelBufDesc]() == 16, "CorbelBufDesc must be 16 bytes")
+
+@[repr(C)]
+struct CorbelTexDesc
+  width: U32
+  height: U32
+  fmt: U32
+  usage: U32
+  gen: U32
+  alive: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+static_assert(sizeof[CorbelTexDesc]() == 24, "CorbelTexDesc must be 24 bytes")
+
+@[repr(C)]
+struct CorbelPipeDesc
+  gen: U32
+  kind: U8
+  blend: U8
+  cull: U8
+  depth_test: U8
+  depth_write: U8
+  alive: U8
+  pad0: U8
+  pad1: U8
+  vs_digest: StaticArray[U8, 32]
+  fs_digest: StaticArray[U8, 32]
+  cs_digest: StaticArray[U8, 32]
+end
+
+static_assert(sizeof[CorbelPipeDesc]() == 108, "CorbelPipeDesc must be 108 bytes")
+
+struct CorbelResourceTable
+  bufs: StaticArray[CorbelBufDesc, 128]
+  texs: StaticArray[CorbelTexDesc, 128]
+  pipes: StaticArray[CorbelPipeDesc, 128]
+
+  @[nogc]
+  mut def register_buf(slot: U32, byte_len: U32, usage: U32) -> CorbelBufId
+    if slot >= corbel_max_slots
+      return CorbelBufId.new(corbel_max_slots, 0)
+    end
+    idx = slot.to_usize
+    next_gen = @bufs[idx].gen + 1
+    if next_gen == 0
+      next_gen = 1
+    end
+    @bufs[idx] = CorbelBufDesc.new(byte_len, usage, next_gen, 1, 0, 0, 0)
+    CorbelBufId.new(slot, next_gen)
+  end
+
+  @[nogc]
+  mut def retire_buf(id: CorbelBufId) -> I32
+    if !self.check_buf(id, 0, 0)
+      return corbel_err_bad_handle
+    end
+    @bufs[id.slot.to_usize].alive = 0
+    corbel_ok
+  end
+
+  @[nogc]
+  def check_buf(id: CorbelBufId, offset: U32, len: U32) -> Bool
+    if id.slot >= corbel_max_slots || id.gen == 0
+      return false
+    end
+    d = @bufs[id.slot.to_usize]
+    if d.alive == 0 || d.gen != id.gen
+      return false
+    end
+    end_off = offset.to_u64 + len.to_u64
+    end_off <= d.byte_len.to_u64
+  end
+
+  @[nogc]
+  mut def register_tex(slot: U32, width: U32, height: U32, fmt: U32, usage: U32) -> CorbelTexId
+    if slot >= corbel_max_slots || width == 0 || height == 0 || !format_is_valid(fmt)
+      return CorbelTexId.new(corbel_max_slots, 0)
+    end
+    idx = slot.to_usize
+    next_gen = @texs[idx].gen + 1
+    if next_gen == 0
+      next_gen = 1
+    end
+    @texs[idx] = CorbelTexDesc.new(width, height, fmt, usage, next_gen, 1, 0, 0, 0)
+    CorbelTexId.new(slot, next_gen)
+  end
+
+  @[nogc]
+  mut def retire_tex(id: CorbelTexId) -> I32
+    if !self.check_tex(id)
+      return corbel_err_bad_handle
+    end
+    @texs[id.slot.to_usize].alive = 0
+    corbel_ok
+  end
+
+  @[nogc]
+  def check_tex(id: CorbelTexId) -> Bool
+    if id.slot >= corbel_max_slots || id.gen == 0
+      return false
+    end
+    d = @texs[id.slot.to_usize]
+    d.alive != 0 && d.gen == id.gen
+  end
+
+  @[nogc]
+  mut def register_pipe(slot: U32, kind: U8, blend: U8, cull: U8, depth_test: U8, depth_write: U8) -> CorbelPipeId
+    if slot >= corbel_max_slots || (kind != corbel_pipe_graphics && kind != corbel_pipe_compute)
+      return CorbelPipeId.new(corbel_max_slots, 0)
+    end
+    idx = slot.to_usize
+    next_gen = @pipes[idx].gen + 1
+    if next_gen == 0
+      next_gen = 1
+    end
+    z = StaticArray[U8, 32].zero()
+    @pipes[idx] = CorbelPipeDesc.new(next_gen, kind, blend, cull, depth_test, depth_write, 1, 0, 0, z, z, z)
+    CorbelPipeId.new(slot, next_gen)
+  end
+
+  @[nogc]
+  mut def set_pipe_digests(id: CorbelPipeId, vs: StaticArray[U8, 32], fs: StaticArray[U8, 32], cs: StaticArray[U8, 32]) -> I32
+    if !self.check_pipe(id)
+      return corbel_err_bad_handle
+    end
+    idx = id.slot.to_usize
+    @pipes[idx].vs_digest = vs
+    @pipes[idx].fs_digest = fs
+    @pipes[idx].cs_digest = cs
+    corbel_ok
+  end
+
+  @[nogc]
+  mut def retire_pipe(id: CorbelPipeId) -> I32
+    if !self.check_pipe(id)
+      return corbel_err_bad_handle
+    end
+    @pipes[id.slot.to_usize].alive = 0
+    corbel_ok
+  end
+
+  @[nogc]
+  def check_pipe(id: CorbelPipeId) -> Bool
+    if id.slot >= corbel_max_slots || id.gen == 0
+      return false
+    end
+    d = @pipes[id.slot.to_usize]
+    d.alive != 0 && d.gen == id.gen
+  end
+end
+
+@[repr(C)]
+struct CorbelTapeReport
+  cmd_count: U32
+  pass_count: U32
+  draw_count: U32
+  dispatch_count: U32
+  copy_count: U32
+  barrier_count: U32
+  data_bytes: U32
+  seal_digest: StaticArray[U8, 32]
+end
+
+@[repr(C)]
+priv struct RawByteSlice
+  ptr: Ptr[U8]
+  len: Usize
+end
+
+@[nogc]
+def make_u8_slice(p: Ptr[U8], n: Usize) -> Slice[U8]
+  bitcast[Slice[U8]](RawByteSlice.new(p, n))
+end
+
+@[nogc]
+def ptr_is_nonnull[T](p: Ptr[T]) -> Bool
+  bitcast[Usize](p) != 0
+end
+
+@[nogc]
+def pack_f32(v: F32) -> U32
+  bitcast[U32](v)
+end
+
+@[nogc]
+def unpack_f32(bits: U32) -> F32
+  bitcast[F32](bits)
+end
+
+@[nogc]
+def write_cmd_at(buf: Slice[U8], off: Usize, cmd: CorbelCmd) -> Void
+  binary.put_u16_le(buf, off + 0, cmd.opcode)
+  binary.put_u16_le(buf, off + 2, cmd.flags)
+  binary.put_u16_le(buf, off + 4, cmd.pass_index)
+  binary.put_u16_le(buf, off + 6, cmd.aux16)
+  binary.put_u32_le(buf, off + 8, cmd.arg0)
+  binary.put_u32_le(buf, off + 12, cmd.arg1)
+  binary.put_u32_le(buf, off + 16, cmd.arg2)
+  binary.put_u32_le(buf, off + 20, cmd.arg3)
+  binary.put_u32_le(buf, off + 24, cmd.arg4)
+  binary.put_u32_le(buf, off + 28, cmd.arg5)
+end
+
+@[nogc]
+def read_cmd_at(buf: Slice[U8], off: Usize) -> CorbelCmd
+  CorbelCmd.new(
+    binary.get_u16_le(buf, off + 0),
+    binary.get_u16_le(buf, off + 2),
+    binary.get_u16_le(buf, off + 4),
+    binary.get_u16_le(buf, off + 6),
+    binary.get_u32_le(buf, off + 8),
+    binary.get_u32_le(buf, off + 12),
+    binary.get_u32_le(buf, off + 16),
+    binary.get_u32_le(buf, off + 20),
+    binary.get_u32_le(buf, off + 24),
+    binary.get_u32_le(buf, off + 28)
+  )
+end
+
+@[nogc]
+def write_header_at(buf: Slice[U8], h: CorbelHeader) -> Void
+  binary.put_u32_le(buf, 0, h.magic)
+  binary.put_u16_le(buf, 4, h.version)
+  binary.put_u16_le(buf, 6, h.flags)
+  binary.put_u32_le(buf, 8, h.cmd_count)
+  binary.put_u32_le(buf, 12, h.data_bytes)
+  binary.put_u32_le(buf, 16, h.pass_count)
+  binary.put_u32_le(buf, 20, h.reserved0)
+  binary.put_u32_le(buf, 24, h.reserved1)
+  binary.put_u32_le(buf, 28, h.reserved2)
+end
+
+@[nogc]
+def read_header_at(buf: Slice[U8]) -> CorbelHeader
+  CorbelHeader.new(
+    binary.get_u32_le(buf, 0),
+    binary.get_u16_le(buf, 4),
+    binary.get_u16_le(buf, 6),
+    binary.get_u32_le(buf, 8),
+    binary.get_u32_le(buf, 12),
+    binary.get_u32_le(buf, 16),
+    binary.get_u32_le(buf, 20),
+    binary.get_u32_le(buf, 24),
+    binary.get_u32_le(buf, 28)
+  )
+end
+
+struct CorbelTapeWriter
+  out_buf: Ptr[U8]
+  cap: Usize
+  cmd_count: U32
+  pass_count: U32
+  data_len: U32
+  finalized: U8
+  cmd_cap: U32
+  data_base: Usize
+
+  @[nogc]
+  mut def init(buf: Slice[U8], max_cmds: U32) -> I32
+    header_bytes: Usize = 32
+    cmds_bytes = max_cmds.to_usize * 32
+    if buf.len < header_bytes + cmds_bytes + corbel_seal_bytes
+      return corbel_err_truncated
+    end
+    @out_buf = buf.ptr
+    @cap = buf.len
+    @cmd_count = 0
+    @pass_count = 0
+    @data_len = 0
+    @finalized = 0
+    @cmd_cap = max_cmds
+    @data_base = header_bytes + cmds_bytes
+    corbel_ok
+  end
+
+  @[nogc]
+  mut def push_data(payload: Slice[U8]) -> I64
+    if @finalized != 0
+      return -1
+    end
+    pos = @data_base + @data_len.to_usize
+    if pos + payload.len + corbel_seal_bytes > @cap
+      return -1
+    end
+    i: Usize = 0
+    while i < payload.len
+      @out_buf[pos + i] = payload[i]
+      i += 1
+    end
+    off = @data_len.to_i64
+    @data_len += payload.len.to_u32
+    off
+  end
+
+  @[nogc]
+  mut def push_cmd(cmd: CorbelCmd) -> I32
+    if @finalized != 0
+      return corbel_err_invalid_arg
+    end
+    if @cmd_count >= @cmd_cap
+      return corbel_err_full
+    end
+    off: Usize = 32 + @cmd_count.to_usize * 32
+    s = make_u8_slice(@out_buf, @cap)
+    write_cmd_at(s, off, cmd)
+    @cmd_count += 1
+    if cmd.opcode == corbel_cmd_begin_pass
+      @pass_count += 1
+    end
+    corbel_ok
+  end
+
+  @[nogc]
+  mut def push_begin_pass(pass_idx: U16, color_tex: CorbelTexId, depth_tex: CorbelTexId, has_depth: Bool) -> I32
+    fl: U16 = 0
+    if has_depth
+      fl = 1
+    end
+    self.push_cmd(CorbelCmd.new(corbel_cmd_begin_pass, fl, pass_idx, 0, color_tex.slot, color_tex.gen, depth_tex.slot, depth_tex.gen, 0, 0))
+  end
+
+  @[nogc]
+  mut def push_end_pass(pass_idx: U16) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_end_pass, 0, pass_idx, 0, 0, 0, 0, 0, 0, 0))
+  end
+
+  @[nogc]
+  mut def push_clear_color(pass_idx: U16, tex: CorbelTexId, r: F32, g: F32, b: F32, a: F32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_clear_color, 0, pass_idx, 0, tex.slot, tex.gen, pack_f32(r), pack_f32(g), pack_f32(b), pack_f32(a)))
+  end
+
+  @[nogc]
+  mut def push_clear_depth(pass_idx: U16, tex: CorbelTexId, depth: F32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_clear_depth, 0, pass_idx, 0, tex.slot, tex.gen, pack_f32(depth), 0, 0, 0))
+  end
+
+  @[nogc]
+  mut def push_bind_pipe(pass_idx: U16, pipe: CorbelPipeId) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_bind_pipe, 0, pass_idx, 0, pipe.slot, pipe.gen, 0, 0, 0, 0))
+  end
+
+  @[nogc]
+  mut def push_draw_non_indexed(pass_idx: U16, vbuf: CorbelBufId, byte_offset: U32, vert_count: U32, tex: CorbelTexId, has_tex: Bool) -> I32
+    fl: U16 = 0
+    if has_tex
+      fl = 1
+    end
+    self.push_cmd(CorbelCmd.new(corbel_cmd_draw_non_indexed, fl, pass_idx, 0, vbuf.slot, vbuf.gen, byte_offset, vert_count, tex.slot, tex.gen))
+  end
+
+  @[nogc]
+  mut def push_draw_indexed(pass_idx: U16, vbuf: CorbelBufId, ibuf: CorbelBufId, idx_offset_bytes: U32, idx_count: U32, vert_count: U32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_draw_indexed, 0, pass_idx, 0, vbuf.slot, vbuf.gen, ibuf.slot, ibuf.gen, idx_offset_bytes, idx_count | (vert_count << 16)))
+  end
+
+  @[nogc]
+  mut def push_dispatch(pass_idx: U16, gx: U32, gy: U32, gz: U32, buf0: CorbelBufId, buf_count: U32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_dispatch, 0, pass_idx, buf_count.to_u16, gx, gy, gz, buf0.slot, buf0.gen, 0))
+  end
+
+  @[nogc]
+  mut def push_copy_buf(pass_idx: U16, src: CorbelBufId, src_off: U32, dst: CorbelBufId, dst_off: U32, byte_len: U32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_copy_buf, 0, pass_idx, 0, src.slot, src.gen, dst.slot, dst.gen, src_off, dst_off))
+  end
+
+  @[nogc]
+  mut def push_copy_buf_sized(pass_idx: U16, src: CorbelBufId, src_off: U32, dst: CorbelBufId, dst_off: U32, byte_len: U32) -> I32
+    # Store 24-byte copy descriptor in payload section so offsets and length are full U32.
+    desc = StaticArray[U8, 24].zero()
+    binary.put_u32_le(desc.as_slice, 0, src.slot)
+    binary.put_u32_le(desc.as_slice, 4, src.gen)
+    binary.put_u32_le(desc.as_slice, 8, src_off)
+    binary.put_u32_le(desc.as_slice, 12, dst.slot)
+    binary.put_u32_le(desc.as_slice, 16, dst_off)
+    binary.put_u32_le(desc.as_slice, 20, byte_len)
+    off = self.push_data(desc.as_slice)
+    if off < 0
+      return corbel_err_full
+    end
+    self.push_cmd(CorbelCmd.new(corbel_cmd_copy_buf, 1, pass_idx, 0, off.to_u32, 24, dst.gen, 0, 0, 0))
+  end
+
+  @[nogc]
+  mut def push_barrier(pass_idx: U16, mask_lo: U32, mask_hi: U32) -> I32
+    self.push_cmd(CorbelCmd.new(corbel_cmd_barrier, 0, pass_idx, 0, mask_lo, mask_hi, 0, 0, 0, 0))
+  end
+
+  @[nogc]
+  mut def finalize() -> I64
+    if @finalized != 0
+      return -1
+    end
+    # Pack data section directly after cmds (no gap) so the serialized tape is dense.
+    packed_data_off: Usize = 32 + @cmd_count.to_usize * 32
+    if packed_data_off != @data_base && @data_len > 0
+      i: Usize = 0
+      while i < @data_len.to_usize
+        @out_buf[packed_data_off + i] = @out_buf[@data_base + i]
+        i += 1
+      end
+    end
+    body_len = packed_data_off + @data_len.to_usize
+    if body_len + corbel_seal_bytes > @cap
+      return -1
+    end
+    hdr = CorbelHeader.new(corbel_magic, corbel_abi_version, 0, @cmd_count, @data_len, @pass_count, 0, 0, 0)
+    full = make_u8_slice(@out_buf, @cap)
+    write_header_at(full, hdr)
+    digest = blake3.hash(full.slice(0, body_len))
+    j: Usize = 0
+    while j < corbel_seal_bytes
+      @out_buf[body_len + j] = digest[j]
+      j += 1
+    end
+    @finalized = 1
+    (body_len + corbel_seal_bytes).to_i64
+  end
+end
+
+@[nogc]
+def tape_data_offset(hdr: CorbelHeader) -> Usize
+  32 + hdr.cmd_count.to_usize * 32
+end
+
+# Single-pass O(N) tape verifier checking magic, version, BLAKE3-256 seal,
+# pass nesting, handle generations, pipeline kind, and byte-slice bounds.
+@[nogc]
+def verify_corbel_tape(tape: Slice[U8], table: Ptr[CorbelResourceTable], out_report: Ptr[CorbelTapeReport]?) -> I32
+  if tape.len < 32 + corbel_seal_bytes
+    return corbel_err_truncated
+  end
+  hdr = read_header_at(tape)
+  if hdr.magic != corbel_magic
+    return corbel_err_bad_magic
+  end
+  if hdr.version != corbel_abi_version
+    return corbel_err_bad_version
+  end
+  cmds_bytes = hdr.cmd_count.to_u64 * 32
+  body_len_u64: U64 = 32 + cmds_bytes + hdr.data_bytes.to_u64
+  total_u64 = body_len_u64 + corbel_seal_bytes.to_u64
+  if total_u64 != tape.len.to_u64
+    return corbel_err_truncated
+  end
+  body_len = body_len_u64.to_usize
+  expected = StaticArray[U8, 32].zero()
+  k: Usize = 0
+  while k < 32
+    expected[k] = tape[body_len + k]
+    k += 1
+  end
+  actual = blake3.hash(tape.slice(0, body_len))
+  if !blake3.digests_equal(expected, actual)
+    return corbel_err_bad_seal
+  end
+
+  data_off = tape_data_offset(hdr)
+  in_pass = false
+  cur_pass: U16 = 0
+  has_pipe = false
+  cur_pipe_kind: U8 = 0
+  draw_count: U32 = 0
+  dispatch_count: U32 = 0
+  copy_count: U32 = 0
+  barrier_count: U32 = 0
+  pass_count: U32 = 0
+
+  i: U32 = 0
+  while i < hdr.cmd_count
+    cmd = read_cmd_at(tape, 32 + i.to_usize * 32)
+    if cmd.opcode == corbel_cmd_nop
+      # No-op command.
+    elsif cmd.opcode == corbel_cmd_begin_pass
+      if in_pass
+        return corbel_err_pass_state
+      end
+      ctex = CorbelTexId.new(cmd.arg0, cmd.arg1)
+      if !table.check_tex(ctex)
+        return corbel_err_bad_handle
+      end
+      if format_is_depth(table.texs[ctex.slot.to_usize].fmt)
+        return corbel_err_bad_format
+      end
+      if (cmd.flags & 1) != 0
+        dtex = CorbelTexId.new(cmd.arg2, cmd.arg3)
+        if !table.check_tex(dtex)
+          return corbel_err_bad_handle
+        end
+        if !format_is_depth(table.texs[dtex.slot.to_usize].fmt)
+          return corbel_err_bad_format
+        end
+      end
+      in_pass = true
+      cur_pass = cmd.pass_index
+      has_pipe = false
+      cur_pipe_kind = 0
+      pass_count += 1
+    elsif cmd.opcode == corbel_cmd_end_pass
+      if !in_pass || cmd.pass_index != cur_pass
+        return corbel_err_pass_state
+      end
+      in_pass = false
+      has_pipe = false
+      cur_pipe_kind = 0
+    elsif cmd.opcode == corbel_cmd_clear_color
+      if !in_pass || cmd.pass_index != cur_pass
+        return corbel_err_pass_state
+      end
+      tex = CorbelTexId.new(cmd.arg0, cmd.arg1)
+      if !table.check_tex(tex)
+        return corbel_err_bad_handle
+      end
+      if format_is_depth(table.texs[tex.slot.to_usize].fmt)
+        return corbel_err_bad_format
+      end
+    elsif cmd.opcode == corbel_cmd_clear_depth
+      if !in_pass || cmd.pass_index != cur_pass
+        return corbel_err_pass_state
+      end
+      tex = CorbelTexId.new(cmd.arg0, cmd.arg1)
+      if !table.check_tex(tex)
+        return corbel_err_bad_handle
+      end
+      if !format_is_depth(table.texs[tex.slot.to_usize].fmt)
+        return corbel_err_bad_format
+      end
+    elsif cmd.opcode == corbel_cmd_bind_pipe
+      pid = CorbelPipeId.new(cmd.arg0, cmd.arg1)
+      if !table.check_pipe(pid)
+        return corbel_err_bad_handle
+      end
+      has_pipe = true
+      cur_pipe_kind = table.pipes[pid.slot.to_usize].kind
+    elsif cmd.opcode == corbel_cmd_draw_non_indexed
+      if !in_pass || cmd.pass_index != cur_pass
+        return corbel_err_pass_state
+      end
+      if !has_pipe || cur_pipe_kind != corbel_pipe_graphics
+        return corbel_err_bad_pipeline
+      end
+      vbuf = CorbelBufId.new(cmd.arg0, cmd.arg1)
+      voff = cmd.arg2
+      vcount = cmd.arg3
+      need_u64 = vcount.to_u64 * 48
+      if need_u64 > 0xFFFFFFFF
+        return corbel_err_bounds
+      end
+      if !table.check_buf(vbuf, voff, need_u64.to_u32)
+        return corbel_err_bounds
+      end
+      if (cmd.flags & 1) != 0
+        tex = CorbelTexId.new(cmd.arg4, cmd.arg5)
+        if !table.check_tex(tex)
+          return corbel_err_bad_handle
+        end
+      end
+      draw_count += 1
+    elsif cmd.opcode == corbel_cmd_draw_indexed
+      if !in_pass || cmd.pass_index != cur_pass
+        return corbel_err_pass_state
+      end
+      if !has_pipe || cur_pipe_kind != corbel_pipe_graphics
+        return corbel_err_bad_pipeline
+      end
+      vbuf = CorbelBufId.new(cmd.arg0, cmd.arg1)
+      ibuf = CorbelBufId.new(cmd.arg2, cmd.arg3)
+      ioff = cmd.arg4
+      icount = cmd.arg5 & 0xFFFF
+      vcount = (cmd.arg5 >> 16) & 0xFFFF
+      if vcount == 0 || icount == 0 || (icount % 3) != 0
+        return corbel_err_bounds
+      end
+      if !table.check_buf(vbuf, 0, vcount * 48)
+        return corbel_err_bounds
+      end
+      if !table.check_buf(ibuf, ioff, icount * 4)
+        return corbel_err_bounds
+      end
+      draw_count += 1
+    elsif cmd.opcode == corbel_cmd_dispatch
+      if !has_pipe || cur_pipe_kind != corbel_pipe_compute
+        return corbel_err_bad_pipeline
+      end
+      if cmd.arg0 == 0 || cmd.arg1 == 0 || cmd.arg2 == 0
+        return corbel_err_invalid_arg
+      end
+      if cmd.aux16 > 0
+        buf0 = CorbelBufId.new(cmd.arg3, cmd.arg4)
+        if !table.check_buf(buf0, 0, 0)
+          return corbel_err_bad_handle
+        end
+      end
+      dispatch_count += 1
+    elsif cmd.opcode == corbel_cmd_copy_buf
+      if cmd.flags == 1
+        d_off = cmd.arg0.to_u64
+        d_len = cmd.arg1.to_u64
+        if d_len != 24 || d_off + d_len > hdr.data_bytes.to_u64
+          return corbel_err_bounds
+        end
+        p = data_off + d_off.to_usize
+        src_id = CorbelBufId.new(binary.get_u32_le(tape, p + 0), binary.get_u32_le(tape, p + 4))
+        src_off = binary.get_u32_le(tape, p + 8)
+        dst_id = CorbelBufId.new(binary.get_u32_le(tape, p + 12), cmd.arg2)
+        dst_off = binary.get_u32_le(tape, p + 16)
+        blen = binary.get_u32_le(tape, p + 20)
+        if !table.check_buf(src_id, src_off, blen) || !table.check_buf(dst_id, dst_off, blen)
+          return corbel_err_bounds
+        end
+      else
+        return corbel_err_invalid_arg
+      end
+      copy_count += 1
+    elsif cmd.opcode == corbel_cmd_copy_tex_to_buf
+      tex = CorbelTexId.new(cmd.arg0, cmd.arg1)
+      dst = CorbelBufId.new(cmd.arg2, cmd.arg3)
+      dst_off = cmd.arg4
+      if !table.check_tex(tex)
+        return corbel_err_bad_handle
+      end
+      td = table.texs[tex.slot.to_usize]
+      bpp = format_bytes_per_pixel(td.fmt).to_u64
+      need = td.width.to_u64 * td.height.to_u64 * bpp
+      if need > 0xFFFFFFFF || !table.check_buf(dst, dst_off, need.to_u32)
+        return corbel_err_bounds
+      end
+      copy_count += 1
+    elsif cmd.opcode == corbel_cmd_set_viewport || cmd.opcode == corbel_cmd_set_scissor
+      if cmd.arg2 == 0 || cmd.arg3 == 0
+        return corbel_err_invalid_arg
+      end
+    elsif cmd.opcode == corbel_cmd_barrier
+      barrier_count += 1
+    else
+      return corbel_err_bad_opcode
+    end
+    i += 1
+  end
+
+  if in_pass
+    return corbel_err_pass_state
+  end
+
+  if out_report != nil
+    out_report[0] = CorbelTapeReport.new(
+      hdr.cmd_count,
+      pass_count,
+      draw_count,
+      dispatch_count,
+      copy_count,
+      barrier_count,
+      hdr.data_bytes,
+      actual
+    )
+  end
+  corbel_ok
+end

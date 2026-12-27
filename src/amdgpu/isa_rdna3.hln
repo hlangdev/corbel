@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Clean-room RDNA 3 (gfx1100) wave32 instruction encoder and Corbel IR compute
+# lowering pass. Instruction bit layouts match llvm-mc-19 -mcpu=gfx1100.
+
+import "abi" as abi
+import "ir" as ir
+import "ir_verify" as ir_verify
+
+const reg_vcc_lo: U32 = 0x6A
+const reg_exec_lo: U32 = 0x7E
+const imm_zero: U32 = 0x80
+
+@[nogc]
+def src_vgpr(v: U32) -> U32
+  0x100 + (v & 0xFF)
+end
+
+@[nogc]
+def src_sgpr(s: U32) -> U32
+  s & 0x7F
+end
+
+@[nogc]
+def src_inline_u(val: U32) -> U32
+  0x80 + (val & 0x3F)
+end
+
+@[nogc]
+def enc_s_nop(simm: U32) -> U32
+  0xBF800000 | (simm & 0xFFFF)
+end
+
+@[nogc]
+def enc_s_endpgm() -> U32
+  0xBFB00000
+end
+
+@[nogc]
+def enc_s_sendmsg_dealloc_vgprs() -> U32
+  0xBFB60003
+end
+
+@[nogc]
+def enc_s_waitcnt_lgkm0() -> U32
+  0xBF89FC07
+end
+
+@[nogc]
+def enc_s_waitcnt_vm0() -> U32
+  0xBF8903F7
+end
+
+@[nogc]
+def enc_s_mov_b32(sdst: U32, src0: U32) -> U32
+  0xBE800000 | ((sdst & 0x7F) << 16) | (src0 & 0x1FF)
+end
+
+@[nogc]
+def enc_s_and_saveexec_b32(sdst: U32, src0: U32) -> U32
+  0xBE802000 | ((sdst & 0x7F) << 16) | (src0 & 0x1FF)
+end
+
+@[nogc]
+def enc_s_cbranch_execz(simm16: U32) -> U32
+  0xBFA50000 | (simm16 & 0xFFFF)
+end
+
+@[nogc]
+def enc_vop1(op: U32, vdst: U32, src0: U32) -> U32
+  0x7E000000 | ((vdst & 0xFF) << 17) | ((op & 0xFF) << 9) | (src0 & 0x1FF)
+end
+
+@[nogc]
+def enc_vop2(op: U32, vdst: U32, src0: U32, vsrc1: U32) -> U32
+  ((op & 0x3F) << 25) | ((vdst & 0xFF) << 17) | ((vsrc1 & 0xFF) << 9) | (src0 & 0x1FF)
+end
+
+@[nogc]
+def enc_v_mov_b32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x01, vdst, src0)
+end
+
+@[nogc]
+def enc_v_floor_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x24, vdst, src0)
+end
+
+@[nogc]
+def enc_v_rsq_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x2E, vdst, src0)
+end
+
+@[nogc]
+def enc_v_sqrt_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x33, vdst, src0)
+end
+
+@[nogc]
+def enc_v_add_f32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x03, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_sub_f32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x04, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_mul_f32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x08, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_min_f32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x0F, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_max_f32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x10, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_lshlrev_b32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x18, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_lshrrev_b32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x19, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_and_b32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x1B, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_or_b32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x1C, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_xor_b32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x1D, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_add_nc_u32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x25, vdst, src0, vsrc1)
+end
+
+@[nogc]
+def enc_v_sub_nc_u32(vdst: U32, src0: U32, vsrc1: U32) -> U32
+  enc_vop2(0x26, vdst, src0, vsrc1)
+end
+
+struct Rdna3Emitter
+  words: Ptr[U32]
+  cap_dw: U32
+  len_dw: U32
+
+  @[nogc]
+  mut def emit(w: U32) -> I32
+    if @len_dw >= @cap_dw
+      return abi.corbel_err_full
+    end
+    @words[@len_dw.to_usize] = w
+    @len_dw += 1
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def emit2(w0: U32, w1: U32) -> I32
+    if @len_dw + 2 > @cap_dw
+      return abi.corbel_err_full
+    end
+    @words[@len_dw.to_usize] = w0
+    @words[@len_dw.to_usize + 1] = w1
+    @len_dw += 2
+    abi.corbel_ok
+  end
+
+  @[nogc]
+  mut def s_load_b64(sdst: U32, sbase: U32, off24: U32) -> I32
+    w0 = 0xF4040000 | ((sdst & 0x7F) << 6) | ((sbase >> 1) & 0x3F)
+    w1 = 0xF8000000 | (off24 & 0x00FFFFFF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def s_load_b32(sdst: U32, sbase: U32, off24: U32) -> I32
+    w0 = 0xF4000000 | ((sdst & 0x7F) << 6) | ((sbase >> 1) & 0x3F)
+    w1 = 0xF8000000 | (off24 & 0x00FFFFFF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def v_fma_f32(vdst: U32, src0: U32, src1: U32, src2: U32) -> I32
+    w0 = 0xD6130000 | (vdst & 0xFF)
+    w1 = ((src2 & 0x1FF) << 18) | ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def v_mul_lo_u32(vdst: U32, src0: U32, src1: U32) -> I32
+    w0 = 0xD72C0000 | (vdst & 0xFF)
+    w1 = ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def v_add_co_u32(vdst: U32, sdst: U32, src0: U32, src1: U32) -> I32
+    w0 = 0xD7000000 | ((sdst & 0x7F) << 8) | (vdst & 0xFF)
+    w1 = ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def v_add_co_ci_u32(vdst: U32, sdst: U32, src0: U32, src1: U32, ssrc2: U32) -> I32
+    w0 = 0xD5200000 | ((sdst & 0x7F) << 8) | (vdst & 0xFF)
+    w1 = ((ssrc2 & 0x1FF) << 18) | ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def v_cmp_lt_u32(sdst: U32, src0: U32, src1: U32) -> I32
+    w0 = 0xD4490000 | (sdst & 0xFF)
+    w1 = ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def global_load_b32(vdst: U32, vaddr_lo: U32) -> I32
+    w0: U32 = 0xDC520000
+    w1: U32 = ((vdst & 0xFF) << 24) | (0x7C << 16) | (vaddr_lo & 0xFF)
+    self.emit2(w0, w1)
+  end
+
+  @[nogc]
+  mut def global_store_b32(vaddr_lo: U32, vdata: U32) -> I32
+    w0: U32 = 0xDC6A0000
+    w1: U32 = (0x7C << 16) | ((vdata & 0xFF) << 8) | (vaddr_lo & 0xFF)
+    self.emit2(w0, w1)
+  end
+end
+
+# Lowers a verified straight-line compute Corbel IR module to wave32 gfx1100
+# instructions. ABI convention: s[0:1] = kernarg ptr containing buf0 base (u64).
+# Virtual registers r0..r31 map to v16..v47; v0 holds thread_id.x; v[4:5] address temp.
+@[nogc]
+def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32, out_len_dw: Ptr[U32]) -> I32
+  rep = ir_verify.CorbelIrReport.zero()
+  vrc = ir_verify.verify_corbel_ir(module, &rep)
+  if vrc != abi.corbel_ok
+    return vrc
+  end
+  if rep.stage != ir.ir_stage_compute
+    return ir.ir_err_bad_stage
+  end
+  hdr = ir.ir_read_header(module)
+  em = Rdna3Emitter.new(out_words, cap_dw, 0)
+
+  # Load buf0 base pointer (u64) from s[0:1] into s[4:5].
+  em.s_load_b64(4, 0, 0)
+  em.emit(enc_s_waitcnt_lgkm0())
+
+  i: U32 = 0
+  while i < hdr.insn_count
+    ins = ir.ir_read_insn(module, 32 + i.to_usize * 8)
+    op = ins.op
+    vd: U32 = 16 + ins.dst.to_u32
+    va: U32 = 16 + ins.a.to_u32
+    vb: U32 = 16 + ins.b.to_u32
+    vc: U32 = 16 + ins.c.to_u32
+
+    if op == ir.ir_nop
+      em.emit(enc_s_nop(0))
+    elsif op == ir.ir_load_in_u
+      em.emit(enc_v_mov_b32(vd, src_vgpr(0)))
+    elsif op == ir.ir_mov_f || op == ir.ir_mov_u
+      em.emit(enc_v_mov_b32(vd, src_vgpr(va)))
+    elsif op == ir.ir_load_const_f
+      bits = abi.pack_f32(ir.ir_read_const_f32(module, hdr, ins.imm16))
+      em.emit2(enc_v_mov_b32(vd, 0xFF), bits)
+    elsif op == ir.ir_load_const_u
+      em.emit2(enc_v_mov_b32(vd, 0xFF), ins.imm16.to_u32)
+    elsif op == ir.ir_add_f
+      em.emit(enc_v_add_f32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_sub_f
+      em.emit(enc_v_sub_f32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_mul_f
+      em.emit(enc_v_mul_f32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_fma_f
+      em.v_fma_f32(vd, src_vgpr(va), src_vgpr(vb), src_vgpr(vc))
+    elsif op == ir.ir_min_f
+      em.emit(enc_v_min_f32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_max_f
+      em.emit(enc_v_max_f32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_sqrt_f
+      em.emit(enc_v_sqrt_f32(vd, src_vgpr(va)))
+    elsif op == ir.ir_rsqrt_f
+      em.emit(enc_v_rsq_f32(vd, src_vgpr(va)))
+    elsif op == ir.ir_floor_f
+      em.emit(enc_v_floor_f32(vd, src_vgpr(va)))
+    elsif op == ir.ir_add_u
+      em.emit(enc_v_add_nc_u32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_sub_u
+      em.emit(enc_v_sub_nc_u32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_mul_u
+      em.v_mul_lo_u32(vd, src_vgpr(va), src_vgpr(vb))
+    elsif op == ir.ir_and_u
+      em.emit(enc_v_and_b32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_or_u
+      em.emit(enc_v_or_b32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_xor_u
+      em.emit(enc_v_xor_b32(vd, src_vgpr(va), vb))
+    elsif op == ir.ir_shl_u
+      em.emit(enc_v_lshlrev_b32(vd, src_vgpr(vb), va))
+    elsif op == ir.ir_shr_u
+      em.emit(enc_v_lshrrev_b32(vd, src_vgpr(vb), va))
+    elsif op == ir.ir_load_buf_f || op == ir.ir_load_buf_u
+      em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
+      em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(4), src_vgpr(4))
+      em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(5), imm_zero, reg_vcc_lo)
+      em.global_load_b32(vd, 4)
+      em.emit(enc_s_waitcnt_vm0())
+    elsif op == ir.ir_store_buf_f || op == ir.ir_store_buf_u
+      em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
+      em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(4), src_vgpr(4))
+      em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(5), imm_zero, reg_vcc_lo)
+      em.global_store_b32(4, vb)
+    elsif op == ir.ir_end
+      em.emit(enc_s_sendmsg_dealloc_vgprs())
+      em.emit(enc_s_endpgm())
+      break
+    else
+      return ir.ir_err_bad_op
+    end
+    i += 1
+  end
+
+  if em.len_dw >= cap_dw
+    return abi.corbel_err_full
+  end
+  out_len_dw[0] = em.len_dw
+  abi.corbel_ok
+end
