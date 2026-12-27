@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Generates valid and 1-byte-tampered CRBL/CBIR fixture files for HV verification.
+
+import "abi" as abi
+import "ir" as ir
+
+extern "C" def fx_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def fx_write(fd: I32, buf: Ptr[U8], len: Usize) -> I64 = "write"
+extern "C" def fx_close(fd: I32) -> I32 = "close"
+
+const fx_wronly_creat_trunc: I32 = 577
+
+@[nogc]
+def write_file_bytes(path: Ptr[U8], ptr: Ptr[U8], len: Usize) -> Bool
+  fd = fx_open(path, fx_wronly_creat_trunc, 420)
+  if fd < 0
+    return false
+  end
+  off: Usize = 0
+  while off < len
+    n = fx_write(fd, &ptr[off], len - off)
+    if n <= 0
+      _ = fx_close(fd)
+      return false
+    end
+    off += n.to_usize
+  end
+  _ = fx_close(fd)
+  true
+end
+
+@[nogc]
+def main() -> I32
+  # 1. Valid compute Corbel IR module.
+  ib = ir.CorbelIrBuilder.zero()
+  ib.init(ir.ir_stage_compute, 8, 1, 0, 128)
+  ib.set_workgroup(32, 1, 1)
+  k2 = ib.add_const_f32(2.0).to_u16
+  k1 = ib.add_const_f32(1.0).to_u16
+  ib.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  ib.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  ib.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k2)
+  ib.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k1)
+  ib.emit(ir.ir_fma_f, 4, 1, 2, 3, 0, 0)
+  ib.emit(ir.ir_store_buf_f, 0, 0, 4, 0, 0, 0)
+  ib.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  cbir = StaticArray[U8, 2048].zero()
+  clen = ib.finalize(cbir.as_slice, nil)
+  if clen <= 64
+    return 1
+  end
+  if !write_file_bytes("build/verify/valid_compute.cbir", &cbir[0], clen.to_usize)
+    return 2
+  end
+  cbir[36] = cbir[36] ^ 0x01
+  if !write_file_bytes("build/verify_tampered/tampered_compute.cbir", &cbir[0], clen.to_usize)
+    return 3
+  end
+
+  # 2. Valid CRBL command tape.
+  table = abi.CorbelResourceTable.zero()
+  ctex = table.register_tex(0, 64, 64, abi.corbel_fmt_rgba8_unorm, abi.corbel_tex_color_target)
+  dtex = table.register_tex(1, 64, 64, abi.corbel_fmt_d32f, abi.corbel_tex_depth_target)
+  vbuf = table.register_buf(0, 48 * 3, abi.corbel_usage_vertex)
+  pipe = table.register_pipe(0, abi.corbel_pipe_graphics, abi.corbel_blend_none, abi.corbel_cull_none, 1, 1)
+
+  crbl = StaticArray[U8, 2048].zero()
+  tw = abi.CorbelTapeWriter.zero()
+  if tw.init(crbl.as_slice, 16) != abi.corbel_ok
+    return 4
+  end
+  _ = tw.push_begin_pass(0, ctex, dtex, true)
+  _ = tw.push_clear_color(0, ctex, 0.0, 0.0, 0.0, 1.0)
+  _ = tw.push_clear_depth(0, dtex, 1.0)
+  _ = tw.push_bind_pipe(0, pipe)
+  _ = tw.push_draw_non_indexed(0, vbuf, 0, 3, ctex, false)
+  _ = tw.push_end_pass(0)
+  tlen = tw.finalize()
+  if tlen <= 64
+    return 5
+  end
+  if !write_file_bytes("build/verify/valid_frame.crbl", &crbl[0], tlen.to_usize)
+    return 6
+  end
+  crbl[40] = crbl[40] ^ 0xFF
+  if !write_file_bytes("build/verify_tampered/tampered_frame.crbl", &crbl[0], tlen.to_usize)
+    return 7
+  end
+  0
+end

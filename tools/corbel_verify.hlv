@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Dual-plane HV ("H Vigil") sandboxed verifier for Corbel IR (.cbir) modules
+# and CRBL command tapes (.crbl). Runs inside an OS-locked Target process with
+# Cap.fs_read scoped strictly to build/verify/ and enforces full BLAKE3-256
+# seals plus full Corbel IR structural/type/fuel checks.
+
+import "std/hv" as hv
+import "std/str" as str
+import "blake3" as blake3
+import "abi" as abi
+import "ir_verify" as ir_verify
+
+meta CorbelArtifactWarden
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("Corbel verifier denied out-of-policy intent call")
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.abort("Corbel verifier denied opaque FFI residual taint")
+  end
+
+  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|
+    return Action.abort("Corbel verifier exceeded control-flow taint budget")
+  end
+end
+
+@[sanitizer]
+@[max_branch_bits(12)]
+def validate_cbir_bytes(raw: Array[U8]~net_untrusted) -> Result[U32~trusted, HvErr]
+  if raw.len < 64
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  if raw.len > 65536
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  buf = StaticArray[U8, 65536].zero()
+  n = raw.len.declassify_trusted
+  i: Usize = 0
+  while i < n
+    buf[i] = raw[i].declassify_trusted
+    i += 1
+  end
+  rep = ir_verify.CorbelIrReport.zero()
+  rc = ir_verify.verify_corbel_ir(buf.as_slice.slice(0, n), &rep)
+  if rc != abi.corbel_ok
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  Result[U32~trusted, HvErr].ok(rep.insn_count)
+end
+
+@[sanitizer]
+@[max_branch_bits(12)]
+def validate_crbl_bytes(raw: Array[U8]~net_untrusted) -> Result[U32~trusted, HvErr]
+  if raw.len < 64
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  if raw.len > 65536
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  buf = StaticArray[U8, 65536].zero()
+  n = raw.len.declassify_trusted
+  i: Usize = 0
+  while i < n
+    buf[i] = raw[i].declassify_trusted
+    i += 1
+  end
+  sl = buf.as_slice.slice(0, n)
+  hdr = abi.read_header_at(sl)
+  if hdr.magic != abi.magic_crbl() or hdr.version != abi.abi_version()
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  if hdr.cmd_count > 4096
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  body_len_u64: U64 = 32 + hdr.cmd_count.to_u64 * 32 + hdr.data_bytes.to_u64
+  if body_len_u64 + 32 != n.to_u64
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  body_len = body_len_u64.to_usize
+  expected = StaticArray[U8, 32].zero()
+  k: Usize = 0
+  while k < 32
+    expected[k] = buf[body_len + k]
+    k += 1
+  end
+  actual = blake3.hash(sl.slice(0, body_len))
+  if !blake3.digests_equal(expected, actual)
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  Result[U32~trusted, HvErr].ok(hdr.cmd_count)
+end
+
+def verify_dir() -> Result[U32, HvErr]
+  verified: U32 = 0
+  with_intent(
+    label: "corbel_artifact_verify",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "build/verify/",
+    max_ops: 64,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    names = Fs.list_dir(ctx, "build/verify")?
+    i: Usize = 0
+    while i < names.len
+      name = names[i]
+      if str.ends_with(name, ".cbir")
+        raw = Fs.read_bytes(ctx, "build/verify/" + name)?
+        insns = validate_cbir_bytes(raw)?
+        puts("PASS #{name} (cbir, insns=#{insns}, blake3=ok)")
+        verified += 1
+      elsif str.ends_with(name, ".crbl")
+        raw = Fs.read_bytes(ctx, "build/verify/" + name)?
+        cmds = validate_crbl_bytes(raw)?
+        puts("PASS #{name} (crbl, cmds=#{cmds}, blake3=ok)")
+        verified += 1
+      end
+      i += 1
+    end
+  end
+  if verified == 0
+    puts("FAIL no .cbir or .crbl artifacts found under build/verify/")
+    return Result[U32, HvErr].err(HvErr.io_error)
+  end
+  Result[U32, HvErr].ok(verified)
+end
+
+def main() -> I32
+  res = verify_dir()
+  match res
+  when .ok(count)
+    puts("OK   HV sandbox verified #{count} Corbel artifact(s) with full BLAKE3-256")
+    return 0
+  when .err(e)
+    puts("FAIL HV verifier aborted with HvErr=#{e.to_u16}")
+    return 1
+  end
+end

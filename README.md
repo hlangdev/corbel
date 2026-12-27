@@ -18,12 +18,15 @@ See [DESIGN.md](DESIGN.md) for the prior-art notes behind each subsystem.
 
 ## Build & Test
 
-Requires the **H** toolchain (`hlc`).
+Requires the **H** toolchain (`hlc`), and optionally **HV** (`hvc`) for `hv-verify`.
 
 ```sh
 make test
+make hv-verify
 make probe-amdgpu
 ```
+
+`make hv-verify` runs the sandboxed HV verifier (`tools/corbel_verify.hlv`, `--policy=strict`) against valid and tampered `.cbir`/`.crbl` fixtures and compiles the `HVGM` frame-budget policy (`tools/corbel_guest_gate.hlv`).
 
 `make probe-amdgpu` is read-only by default. Pass `--submit` to test a PM4 `NOP` + `COPY_DATA` write into a fresh GTT buffer.
 
