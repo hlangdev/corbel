@@ -5,7 +5,9 @@
 # interpreter. Uses classic published prior art:
 # - Pineda (1988) half-space edge-function triangle rasterization
 # - Catmull (1974) depth buffer
-# - Blinn-Phong (1977) and Cook-Torrance microfacet BRDF (1982)
+# - Blinn-Phong (1977) and Cook-Torrance microfacet BRDF (1982) with
+#   Trowbridge-Reitz (1975) NDF, Smith (1967) masking, and Schlick (1994) Fresnel
+# - Bilinear texture filtering (Williams, 1983)
 
 import "std/binary" as binary
 import "abi" as abi
@@ -14,6 +16,37 @@ import "ir_verify" as ir_verify
 
 const sw_max_buf_bindings: Usize = 16
 const sw_max_tex_bindings: Usize = 8
+const sw_pi: F32 = 3.14159265
+const sw_wrap_clamp: U8 = 0
+const sw_wrap_repeat: U8 = 1
+const sw_wrap_mirror: U8 = 2
+const sw_dispatch_flag_packed_bufs: U16 = 1
+const sw_dispatch_buf_unbound: U32 = 0xFF
+
+@[nogc]
+def wrap_clamp() -> U8
+  sw_wrap_clamp
+end
+
+@[nogc]
+def wrap_repeat() -> U8
+  sw_wrap_repeat
+end
+
+@[nogc]
+def wrap_mirror() -> U8
+  sw_wrap_mirror
+end
+
+@[nogc]
+def dispatch_flag_packed_bufs() -> U16
+  sw_dispatch_flag_packed_bufs
+end
+
+@[nogc]
+def dispatch_buf_unbound() -> U32
+  sw_dispatch_buf_unbound
+end
 
 @[nogc]
 def f32_abs(x: F32) -> F32
@@ -89,6 +122,94 @@ def f32_sqrt(x: F32) -> F32
 end
 
 @[nogc]
+def f32_is_finite(x: F32) -> Bool
+  bits = abi.pack_f32(x)
+  ((bits >> 23) & 0xFF) != 0xFF
+end
+
+@[nogc]
+def f32_sanitize(x: F32, fallback: F32) -> F32
+  if !f32_is_finite(x)
+    return fallback
+  end
+  x
+end
+
+@[nogc]
+def f32_log2(x: F32) -> F32
+  if !f32_is_finite(x) || x <= 0.0
+    return 0.0
+  end
+  bits = abi.pack_f32(x)
+  exp_raw = ((bits >> 23) & 0xFF).to_i32
+  k: I32 = 0
+  if exp_raw == 0
+    # Rescale subnormals into normal binary32 range before extracting exponent.
+    scaled = x * 16777216.0.to_f32
+    bits = abi.pack_f32(scaled)
+    exp_raw = ((bits >> 23) & 0xFF).to_i32
+    k = exp_raw - 127 - 24
+  else
+    k = exp_raw - 127
+  end
+  mbits = (bits & 0x007FFFFF) | 0x3F800000
+  m = abi.unpack_f32(mbits)
+  if m > 1.41421356.to_f32
+    m = m * 0.5.to_f32
+    k += 1
+  end
+  # Range-reduced artanh series for ln(m) with |t| <= 0.1716.
+  t = (m - 1.0.to_f32) / (m + 1.0.to_f32)
+  t2 = t * t
+  poly = 1.0.to_f32 + t2 * (0.33333334.to_f32 + t2 * (0.2.to_f32 + t2 * (0.14285715.to_f32 + t2 * 0.11111111.to_f32)))
+  ln_m = 2.0.to_f32 * t * poly
+  k.to_f32 + ln_m * 1.44269504.to_f32
+end
+
+@[nogc]
+def f32_exp2(y: F32) -> F32
+  if !f32_is_finite(y)
+    return 0.0
+  end
+  if y < -126.0
+    return 0.0
+  end
+  if y > 127.0
+    return abi.unpack_f32(0x7F7FFFFF)
+  end
+  n = f32_floor(y + 0.5.to_f32).to_i32
+  f = y - n.to_f32
+  z = f * 0.69314718.to_f32
+  p = 1.0.to_f32 + z * (1.0.to_f32 + z * (0.5.to_f32 + z * (0.16666667.to_f32 + z * (0.041666668.to_f32 + z * (0.008333334.to_f32 + z * (0.0013888889.to_f32 + z * 0.0001984127.to_f32))))))
+  if n < -126
+    return 0.0
+  end
+  if n > 127
+    return abi.unpack_f32(0x7F7FFFFF)
+  end
+  scale_bits = (n + 127).to_u32 << 23
+  scale = abi.unpack_f32(scale_bits)
+  p * scale
+end
+
+@[nogc]
+def f32_pow_nonneg(base: F32, exp: F32) -> F32
+  if !f32_is_finite(base) || !f32_is_finite(exp)
+    return 0.0
+  end
+  if exp == 0.0
+    return 1.0
+  end
+  if base <= 0.0
+    return 0.0
+  end
+  if base == 1.0
+    return 1.0
+  end
+  f32_exp2(exp * f32_log2(base))
+end
+
+@[nogc]
 def linear_to_srgb_u8(v: F32) -> U8
   c = f32_clamp(v, 0.0, 1.0)
   # Piecewise gamma 2.2 approximation avoiding libm powf.
@@ -107,6 +228,56 @@ end
 def unorm_to_u8(v: F32) -> U8
   c = f32_clamp(v, 0.0, 1.0)
   (c * 255.0 + 0.5).to_i32.to_u8
+end
+
+struct SwVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[nogc]
+def vec3_dot(a: SwVec3, b: SwVec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def vec3_len2(v: SwVec3) -> F32
+  v.x * v.x + v.y * v.y + v.z * v.z
+end
+
+@[nogc]
+def vec3_sanitize(v: SwVec3) -> SwVec3
+  SwVec3.new(f32_sanitize(v.x, 0.0), f32_sanitize(v.y, 0.0), f32_sanitize(v.z, 0.0))
+end
+
+@[nogc]
+def vec3_normalize_safe(v: SwVec3, ok_out: Ptr[U8]?) -> SwVec3
+  s = vec3_sanitize(v)
+  if !f32_is_finite(v.x) || !f32_is_finite(v.y) || !f32_is_finite(v.z)
+    if ok_out != nil
+      ok_out[0] = 0
+    end
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  l2 = vec3_len2(s)
+  if !f32_is_finite(l2) || l2 <= 0.000000000001
+    if ok_out != nil
+      ok_out[0] = 0
+    end
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  inv = f32_rsqrt(l2)
+  if !f32_is_finite(inv) || inv <= 0.0
+    if ok_out != nil
+      ok_out[0] = 0
+    end
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  if ok_out != nil
+    ok_out[0] = 1
+  end
+  SwVec3.new(s.x * inv, s.y * inv, s.z * inv)
 end
 
 struct SwVec4
@@ -303,6 +474,77 @@ struct SwTexture2D
     a = (c00.w * itx + c10.w * tx) * ity + (c01.w * itx + c11.w * tx) * ty
     SwVec4.new(r, g, b, a)
   end
+end
+
+@[nogc]
+def wrap_coord(t: F32, wrap_mode: U8) -> F32
+  st = f32_sanitize(t, 0.0)
+  if wrap_mode == sw_wrap_repeat
+    return f32_clamp(f32_fract(st), 0.0, 1.0)
+  elsif wrap_mode == sw_wrap_mirror
+    fl = f32_floor(st)
+    period = fl.to_i32
+    fr = st - fl
+    if (period & 1) != 0
+      return f32_clamp(1.0 - fr, 0.0, 1.0)
+    end
+    return f32_clamp(fr, 0.0, 1.0)
+  end
+  f32_clamp(st, 0.0, 1.0)
+end
+
+@[nogc]
+def fetch_rgba32f_clamped(data: Ptr[F32], float_count: Usize, width: U32, height: U32, ix: I32, iy: I32) -> SwVec4
+  if !abi.ptr_is_nonnull[F32](data) || width == 0 || height == 0
+    return SwVec4.new(0.0, 0.0, 0.0, 1.0)
+  end
+  cx = ix
+  cy = iy
+  if cx < 0 cx = 0 end
+  if cy < 0 cy = 0 end
+  if cx >= width.to_i32 cx = width.to_i32 - 1 end
+  if cy >= height.to_i32 cy = height.to_i32 - 1 end
+  off = (cy.to_usize * width.to_usize + cx.to_usize) * 4
+  if off + 4 > float_count
+    return SwVec4.new(0.0, 0.0, 0.0, 1.0)
+  end
+  SwVec4.new(data[off + 0], data[off + 1], data[off + 2], data[off + 3])
+end
+
+# Bilinear texture filter over linear RGBA32F texels (Williams, 1983) using
+# clamp, repeat, or mirror-repeat coordinate wrapping. Preserves HDR values.
+@[nogc]
+def sample_bilinear_rgba32f(
+  data: Ptr[F32],
+  float_count: Usize,
+  width: U32,
+  height: U32,
+  u: F32,
+  v: F32,
+  wrap_mode: U8
+) -> SwVec4
+  if !abi.ptr_is_nonnull[F32](data) || width == 0 || height == 0
+    return SwVec4.new(0.0, 0.0, 0.0, 1.0)
+  end
+  cu = wrap_coord(u, wrap_mode)
+  cv = wrap_coord(v, wrap_mode)
+  fx = cu * (width.to_f32 - 1.0)
+  fy = cv * (height.to_f32 - 1.0)
+  x0 = f32_floor(fx).to_i32
+  y0 = f32_floor(fy).to_i32
+  tx = fx - x0.to_f32
+  ty = fy - y0.to_f32
+  c00 = fetch_rgba32f_clamped(data, float_count, width, height, x0, y0)
+  c10 = fetch_rgba32f_clamped(data, float_count, width, height, x0 + 1, y0)
+  c01 = fetch_rgba32f_clamped(data, float_count, width, height, x0, y0 + 1)
+  c11 = fetch_rgba32f_clamped(data, float_count, width, height, x0 + 1, y0 + 1)
+  itx = 1.0 - tx
+  ity = 1.0 - ty
+  r = (c00.x * itx + c10.x * tx) * ity + (c01.x * itx + c11.x * tx) * ty
+  g = (c00.y * itx + c10.y * tx) * ity + (c01.y * itx + c11.y * tx) * ty
+  b = (c00.z * itx + c10.z * tx) * ity + (c01.z * itx + c11.z * tx) * ty
+  a = (c00.w * itx + c10.w * tx) * ity + (c01.w * itx + c11.w * tx) * ty
+  SwVec4.new(r, g, b, a)
 end
 
 struct SwBufBinding
@@ -687,6 +929,230 @@ def shade_cook_torrance(
   SwVec4.new(f32_clamp(out_r, 0.0, 1.0), f32_clamp(out_g, 0.0, 1.0), f32_clamp(out_b, 0.0, 1.0), 1.0)
 end
 
+# Trowbridge-Reitz (1975) normal distribution function.
+@[nogc]
+def ndf_trowbridge_reitz(ndoth: F32, roughness: F32) -> F32
+  nh = f32_clamp(f32_sanitize(ndoth, 0.0), 0.0, 1.0)
+  rough = f32_clamp(f32_sanitize(roughness, 0.5), 0.04, 1.0)
+  a = rough * rough
+  a2 = a * a
+  denom = nh * nh * (a2 - 1.0) + 1.0
+  val = a2 / f32_max(sw_pi * denom * denom, 0.000000000001)
+  f32_max(f32_sanitize(val, 0.0), 0.0)
+end
+
+# Smith (1967) separable masking-shadowing term for Trowbridge-Reitz NDF.
+@[nogc]
+def smith_g1_ggx(ndotx: F32, roughness: F32) -> F32
+  nx = f32_clamp(f32_sanitize(ndotx, 0.0), 0.0, 1.0)
+  if nx <= 0.0
+    return 0.0
+  end
+  rough = f32_clamp(f32_sanitize(roughness, 0.5), 0.04, 1.0)
+  a = rough * rough
+  a2 = a * a
+  denom = nx + f32_sqrt(a2 + (1.0 - a2) * nx * nx)
+  if denom <= 0.00000001
+    return 0.0
+  end
+  f32_clamp(f32_sanitize((2.0 * nx) / denom, 0.0), 0.0, 1.0)
+end
+
+# Schlick (1994) Fresnel reflectance approximation bounded in [f0, 1].
+@[nogc]
+def fresnel_schlick_scalar(cos_theta: F32, f0: F32) -> F32
+  ct = f32_clamp(f32_sanitize(cos_theta, 0.0), 0.0, 1.0)
+  rf0 = f32_clamp(f32_sanitize(f0, 0.04), 0.0, 1.0)
+  om = 1.0 - ct
+  om2 = om * om
+  om5 = om2 * om2 * om
+  f32_clamp(rf0 + (1.0 - rf0) * om5, rf0, 1.0)
+end
+
+@[nogc]
+def fresnel_schlick(cos_theta: F32, f0: SwVec3) -> SwVec3
+  SwVec3.new(
+    fresnel_schlick_scalar(cos_theta, f0.x),
+    fresnel_schlick_scalar(cos_theta, f0.y),
+    fresnel_schlick_scalar(cos_theta, f0.z)
+  )
+end
+
+# Energy-conserving normalized Blinn-Phong BRDF (Blinn, 1977) with Lambertian
+# diffuse term (1760). Returns pure f(l, v) in sr^-1 without cosine foreshortening.
+@[nogc]
+def brdf_blinn_phong(
+  n: SwVec3,
+  l: SwVec3,
+  v: SwVec3,
+  diffuse: SwVec3,
+  specular: SwVec3,
+  shininess: F32
+) -> SwVec3
+  ok_n: U8 = 0
+  ok_l: U8 = 0
+  ok_v: U8 = 0
+  nn = vec3_normalize_safe(n, &ok_n)
+  ln = vec3_normalize_safe(l, &ok_l)
+  vn = vec3_normalize_safe(v, &ok_v)
+  if ok_n == 0 || ok_l == 0 || ok_v == 0
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  ndotl = vec3_dot(nn, ln)
+  ndotv = vec3_dot(nn, vn)
+  if !f32_is_finite(ndotl) || !f32_is_finite(ndotv) || ndotl <= 0.0 || ndotv <= 0.0
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  ok_h: U8 = 0
+  hn = vec3_normalize_safe(SwVec3.new(ln.x + vn.x, ln.y + vn.y, ln.z + vn.z), &ok_h)
+  s = f32_clamp(f32_sanitize(shininess, 1.0), 0.0, 4096.0)
+  dr = f32_clamp(f32_sanitize(diffuse.x, 0.0), 0.0, 1.0)
+  dg = f32_clamp(f32_sanitize(diffuse.y, 0.0), 0.0, 1.0)
+  db = f32_clamp(f32_sanitize(diffuse.z, 0.0), 0.0, 1.0)
+  sr = f32_clamp(f32_sanitize(specular.x, 0.0), 0.0, 1.0)
+  sg = f32_clamp(f32_sanitize(specular.y, 0.0), 0.0, 1.0)
+  sb = f32_clamp(f32_sanitize(specular.z, 0.0), 0.0, 1.0)
+  max_spec = f32_max(sr, f32_max(sg, sb))
+  kd = f32_clamp(1.0 - max_spec, 0.0, 1.0) / sw_pi
+  spec_lobe: F32 = 0.0
+  if ok_h != 0
+    ndoth = f32_clamp(vec3_dot(nn, hn), 0.0, 1.0)
+    norm = (s + 8.0) / (8.0 * sw_pi)
+    spec_lobe = norm * f32_pow_nonneg(ndoth, s)
+  end
+  SwVec3.new(
+    f32_max(f32_sanitize(dr * kd + sr * spec_lobe, 0.0), 0.0),
+    f32_max(f32_sanitize(dg * kd + sg * spec_lobe, 0.0), 0.0),
+    f32_max(f32_sanitize(db * kd + sb * spec_lobe, 0.0), 0.0)
+  )
+end
+
+# Energy-conserving Cook-Torrance microfacet BRDF (Cook & Torrance, 1982):
+# Trowbridge-Reitz (1975) NDF, Smith (1967) separable GGX masking-shadowing,
+# and Schlick (1994) Fresnel. Returns pure f(l, v) in sr^-1 without cosine term.
+@[nogc]
+def brdf_cook_torrance(
+  n: SwVec3,
+  l: SwVec3,
+  v: SwVec3,
+  albedo: SwVec3,
+  roughness: F32,
+  metallic: F32
+) -> SwVec3
+  ok_n: U8 = 0
+  ok_l: U8 = 0
+  ok_v: U8 = 0
+  nn = vec3_normalize_safe(n, &ok_n)
+  ln = vec3_normalize_safe(l, &ok_l)
+  vn = vec3_normalize_safe(v, &ok_v)
+  if ok_n == 0 || ok_l == 0 || ok_v == 0
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  ndotl = vec3_dot(nn, ln)
+  ndotv = vec3_dot(nn, vn)
+  if !f32_is_finite(ndotl) || !f32_is_finite(ndotv) || ndotl <= 0.0 || ndotv <= 0.0
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  ok_h: U8 = 0
+  hn = vec3_normalize_safe(SwVec3.new(ln.x + vn.x, ln.y + vn.y, ln.z + vn.z), &ok_h)
+  if ok_h == 0
+    return SwVec3.new(0.0, 0.0, 0.0)
+  end
+  ndoth = f32_clamp(vec3_dot(nn, hn), 0.0, 1.0)
+  hdoth = f32_clamp(0.5 * (vec3_dot(vn, hn) + vec3_dot(ln, hn)), 0.0, 1.0)
+  rough = f32_clamp(f32_sanitize(roughness, 0.5), 0.04, 1.0)
+  metal = f32_clamp(f32_sanitize(metallic, 0.0), 0.0, 1.0)
+  alb_r = f32_clamp(f32_sanitize(albedo.x, 0.0), 0.0, 1.0)
+  alb_g = f32_clamp(f32_sanitize(albedo.y, 0.0), 0.0, 1.0)
+  alb_b = f32_clamp(f32_sanitize(albedo.z, 0.0), 0.0, 1.0)
+  f0 = SwVec3.new(
+    0.04 * (1.0 - metal) + alb_r * metal,
+    0.04 * (1.0 - metal) + alb_g * metal,
+    0.04 * (1.0 - metal) + alb_b * metal
+  )
+  f = fresnel_schlick(hdoth, f0)
+  d = ndf_trowbridge_reitz(ndoth, rough)
+  a = rough * rough
+  a2 = a * a
+  # Exact cancellation of 4 * (n.l) * (n.v) between G = G1(l)*G1(v) and Cook-Torrance denom.
+  denom_l = ndotl + f32_sqrt(a2 + (1.0 - a2) * ndotl * ndotl)
+  denom_v = ndotv + f32_sqrt(a2 + (1.0 - a2) * ndotv * ndotv)
+  vis = 1.0 / f32_max(denom_l * denom_v, 0.00000001)
+  kd_scale = (1.0 - metal) / sw_pi
+  out_r = (1.0 - f.x) * kd_scale * alb_r + d * vis * f.x
+  out_g = (1.0 - f.y) * kd_scale * alb_g + d * vis * f.y
+  out_b = (1.0 - f.z) * kd_scale * alb_b + d * vis * f.z
+  SwVec3.new(
+    f32_max(f32_sanitize(out_r, 0.0), 0.0),
+    f32_max(f32_sanitize(out_g, 0.0), 0.0),
+    f32_max(f32_sanitize(out_b, 0.0), 0.0)
+  )
+end
+
+struct SwPerspBary
+  b0: F32
+  b1: F32
+  b2: F32
+  inv_w0: F32
+  inv_w1: F32
+  inv_w2: F32
+  w_rec: F32
+  valid: U8
+end
+
+@[nogc]
+def make_persp_bary_inv_w(b0: F32, b1: F32, b2: F32, inv_w0: F32, inv_w1: F32, inv_w2: F32) -> SwPerspBary
+  if !f32_is_finite(b0) || !f32_is_finite(b1) || !f32_is_finite(b2) || !f32_is_finite(inv_w0) || !f32_is_finite(inv_w1) || !f32_is_finite(inv_w2)
+    return SwPerspBary.zero()
+  end
+  if inv_w0 <= 0.0 || inv_w1 <= 0.0 || inv_w2 <= 0.0
+    return SwPerspBary.zero()
+  end
+  denom = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2
+  if !f32_is_finite(denom) || denom <= 0.00000001
+    return SwPerspBary.zero()
+  end
+  SwPerspBary.new(b0, b1, b2, inv_w0, inv_w1, inv_w2, 1.0.to_f32 / denom, 1)
+end
+
+@[nogc]
+def make_persp_bary(b0: F32, b1: F32, b2: F32, w0: F32, w1: F32, w2: F32) -> SwPerspBary
+  if !f32_is_finite(w0) || !f32_is_finite(w1) || !f32_is_finite(w2) || w0 <= 0.0 || w1 <= 0.0 || w2 <= 0.0
+    return SwPerspBary.zero()
+  end
+  make_persp_bary_inv_w(b0, b1, b2, 1.0.to_f32 / w0, 1.0.to_f32 / w1, 1.0.to_f32 / w2)
+end
+
+# Perspective-correct scalar attribute interpolation for Pineda (1988) triangles.
+@[nogc]
+def persp_interp_f32(pb: SwPerspBary, a0: F32, a1: F32, a2: F32) -> F32
+  if pb.valid == 0
+    return 0.0
+  end
+  num = pb.b0 * a0 * pb.inv_w0 + pb.b1 * a1 * pb.inv_w1 + pb.b2 * a2 * pb.inv_w2
+  f32_sanitize(num * pb.w_rec, 0.0)
+end
+
+@[nogc]
+def persp_interp_vec4(pb: SwPerspBary, a0: SwVec4, a1: SwVec4, a2: SwVec4) -> SwVec4
+  SwVec4.new(
+    persp_interp_f32(pb, a0.x, a1.x, a2.x),
+    persp_interp_f32(pb, a0.y, a1.y, a2.y),
+    persp_interp_f32(pb, a0.z, a1.z, a2.z),
+    persp_interp_f32(pb, a0.w, a1.w, a2.w)
+  )
+end
+
+@[nogc]
+def persp_interp_attr_f32(
+  b0: F32, b1: F32, b2: F32,
+  inv_w0: F32, inv_w1: F32, inv_w2: F32,
+  a0: F32, a1: F32, a2: F32
+) -> F32
+  pb = make_persp_bary_inv_w(b0, b1, b2, inv_w0, inv_w1, inv_w2)
+  persp_interp_f32(pb, a0, a1, a2)
+end
+
 # Rasterizes one triangle in NDC [-1, 1] x [-1, 1], depth [0, 1] using
 # Pineda (1988) half-space edge functions and perspective-correct interpolation.
 @[nogc]
@@ -771,35 +1237,36 @@ def raster_triangle_ndc(
             end
           end
           if pass_z
-            if state.depth_write != 0 && abi.ptr_is_nonnull[F32](surf.depth) && d_idx < surf.depth_count
-              surf.depth[d_idx] = z
+            pb = make_persp_bary_inv_w(b0, b1, b2, inv_w0, inv_w1, inv_w2)
+            if pb.valid != 0
+              if state.depth_write != 0 && abi.ptr_is_nonnull[F32](surf.depth) && d_idx < surf.depth_count
+                surf.depth[d_idx] = z
+              end
+              r = persp_interp_f32(pb, v0.r, v1.r, v2.r)
+              g = persp_interp_f32(pb, v0.g, v1.g, v2.g)
+              b = persp_interp_f32(pb, v0.b, v1.b, v2.b)
+              a = persp_interp_f32(pb, v0.a, v1.a, v2.a)
+              if tex != nil
+                u = persp_interp_f32(pb, v0.u, v1.u, v2.u)
+                v = persp_interp_f32(pb, v0.v, v1.v, v2.v)
+                tc = tex.sample(u, v)
+                r = r * tc.x
+                g = g * tc.y
+                b = b * tc.z
+                a = a * tc.w
+              end
+              if state.use_lighting != 0
+                nx = persp_interp_f32(pb, v0.nx, v1.nx, v2.nx)
+                ny = persp_interp_f32(pb, v0.ny, v1.ny, v2.ny)
+                nz = persp_interp_f32(pb, v0.nz, v1.nz, v2.nz)
+                lit = shade_cook_torrance(r, g, b, nx, ny, nz, state)
+                r = lit.x
+                g = lit.y
+                b = lit.z
+              end
+              surf.write_rgba_blended(px_i.to_u32, py_i.to_u32, r, g, b, a, state.blend)
+              pixels_written += 1
             end
-            interp_inv_w = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2
-            w_rec = 1.0.to_f32 / f32_max(interp_inv_w, 0.000001)
-            r = (b0 * v0.r * inv_w0 + b1 * v1.r * inv_w1 + b2 * v2.r * inv_w2) * w_rec
-            g = (b0 * v0.g * inv_w0 + b1 * v1.g * inv_w1 + b2 * v2.g * inv_w2) * w_rec
-            b = (b0 * v0.b * inv_w0 + b1 * v1.b * inv_w1 + b2 * v2.b * inv_w2) * w_rec
-            a = (b0 * v0.a * inv_w0 + b1 * v1.a * inv_w1 + b2 * v2.a * inv_w2) * w_rec
-            if tex != nil
-              u = (b0 * v0.u * inv_w0 + b1 * v1.u * inv_w1 + b2 * v2.u * inv_w2) * w_rec
-              v = (b0 * v0.v * inv_w0 + b1 * v1.v * inv_w1 + b2 * v2.v * inv_w2) * w_rec
-              tc = tex.sample(u, v)
-              r = r * tc.x
-              g = g * tc.y
-              b = b * tc.z
-              a = a * tc.w
-            end
-            if state.use_lighting != 0
-              nx = (b0 * v0.nx * inv_w0 + b1 * v1.nx * inv_w1 + b2 * v2.nx * inv_w2) * w_rec
-              ny = (b0 * v0.ny * inv_w0 + b1 * v1.ny * inv_w1 + b2 * v2.ny * inv_w2) * w_rec
-              nz = (b0 * v0.nz * inv_w0 + b1 * v1.nz * inv_w1 + b2 * v2.nz * inv_w2) * w_rec
-              lit = shade_cook_torrance(r, g, b, nx, ny, nz, state)
-              r = lit.x
-              g = lit.y
-              b = lit.z
-            end
-            surf.write_rgba_blended(px_i.to_u32, py_i.to_u32, r, g, b, a, state.blend)
-            pixels_written += 1
           end
         end
       end
@@ -855,6 +1322,105 @@ struct SwDevice
   tex_surfs: StaticArray[SwSurface, 128]
   pipe_cs: StaticArray[Slice[U8], 128]
   raster_state: SwRasterState
+end
+
+# Packs buffer slots for buf1..buf3 into CorbelCmd.arg5 (one byte per slot;
+# use sw_dispatch_buf_unbound / 0xFF for unused trailing slots).
+@[nogc]
+def pack_dispatch_extra_bufs(s1: U32, s2: U32, s3: U32) -> U32
+  (s1 & 0xFF) | ((s2 & 0xFF) << 8) | ((s3 & 0xFF) << 16)
+end
+
+@[nogc]
+def push_dispatch_4buf(
+  tw: Ptr[abi.CorbelTapeWriter],
+  pass_idx: U16,
+  gx: U32,
+  gy: U32,
+  gz: U32,
+  buf0: abi.CorbelBufId,
+  buf1_slot: U32,
+  buf2_slot: U32,
+  buf3_slot: U32
+) -> I32
+  packed = pack_dispatch_extra_bufs(buf1_slot, buf2_slot, buf3_slot)
+  tw.push_cmd(abi.CorbelCmd.new(abi.corbel_cmd_dispatch, sw_dispatch_flag_packed_bufs, pass_idx, 4, gx, gy, gz, buf0.slot, buf0.gen, packed))
+end
+
+@[nogc]
+def bind_dispatch_slot(env: Ptr[SwExecEnv], dev: Ptr[SwDevice], bind_idx: Usize, slot: U32) -> I32
+  if bind_idx >= sw_max_buf_bindings
+    return abi.corbel_err_bounds
+  end
+  if slot == sw_dispatch_buf_unbound
+    return abi.corbel_ok
+  end
+  if slot >= abi.max_resource_slots()
+    return abi.corbel_err_bad_handle
+  end
+  idx = slot.to_usize
+  if !abi.ptr_is_nonnull[U8](dev.buf_ptrs[idx]) || dev.table.bufs[idx].alive == 0
+    return abi.corbel_err_bad_handle
+  end
+  env.bufs[bind_idx] = SwBufBinding.new(dev.buf_ptrs[idx], dev.table.bufs[idx].byte_len.to_usize)
+  abi.corbel_ok
+end
+
+# Binds up to 4 compute buffer slots (buf0..buf3) matching isa_rdna3.hln's
+# kernarg table layout while preserving legacy 1-buffer and 2-buffer callers.
+@[nogc]
+def bind_dispatch_bufs(env: Ptr[SwExecEnv], dev: Ptr[SwDevice], cmd: abi.CorbelCmd) -> I32
+  bcount = cmd.aux16.to_usize
+  if bcount > 4
+    bcount = 4
+  end
+  if bcount > 0
+    rc = bind_dispatch_slot(env, dev, 0, cmd.arg3)
+    if rc != abi.corbel_ok
+      return rc
+    end
+  end
+  if (cmd.flags & sw_dispatch_flag_packed_bufs) != 0
+    if bcount > 1
+      rc = bind_dispatch_slot(env, dev, 1, cmd.arg5 & 0xFF)
+      if rc != abi.corbel_ok
+        return rc
+      end
+    end
+    if bcount > 2
+      rc = bind_dispatch_slot(env, dev, 2, (cmd.arg5 >> 8) & 0xFF)
+      if rc != abi.corbel_ok
+        return rc
+      end
+    end
+    if bcount > 3
+      rc = bind_dispatch_slot(env, dev, 3, (cmd.arg5 >> 16) & 0xFF)
+      if rc != abi.corbel_ok
+        return rc
+      end
+    end
+  elsif bcount > 1 && cmd.arg5 < abi.max_resource_slots()
+    rc = bind_dispatch_slot(env, dev, 1, cmd.arg5)
+    if rc != abi.corbel_ok
+      return rc
+    end
+  elsif bcount > 2 && cmd.arg5 >= abi.max_resource_slots()
+    rc = bind_dispatch_slot(env, dev, 1, cmd.arg5 & 0xFF)
+    if rc != abi.corbel_ok
+      return rc
+    end
+    rc = bind_dispatch_slot(env, dev, 2, (cmd.arg5 >> 8) & 0xFF)
+    if rc != abi.corbel_ok
+      return rc
+    end
+    if bcount > 3
+      rc = bind_dispatch_slot(env, dev, 3, (cmd.arg5 >> 16) & 0xFF)
+      if rc != abi.corbel_ok
+        return rc
+      end
+    end
+  end
+  abi.corbel_ok
 end
 
 @[nogc]
@@ -921,17 +1487,9 @@ def execute_corbel_tape_sw(tape: Slice[U8], dev: Ptr[SwDevice], out_report: Ptr[
     elsif cmd.opcode == abi.corbel_cmd_dispatch
       cs = dev.pipe_cs[active_pipe_slot.to_usize]
       env = SwExecEnv.zero()
-      bcount = cmd.aux16.to_usize
-      if bcount > 4
-        bcount = 4
-      end
-      if bcount > 0
-        bslot = cmd.arg3.to_usize
-        env.bufs[0] = SwBufBinding.new(dev.buf_ptrs[bslot], dev.table.bufs[bslot].byte_len.to_usize)
-      end
-      if bcount > 1 && cmd.arg5 < abi.max_resource_slots()
-        s1 = cmd.arg5.to_usize
-        env.bufs[1] = SwBufBinding.new(dev.buf_ptrs[s1], dev.table.bufs[s1].byte_len.to_usize)
+      brc = bind_dispatch_bufs(&env, dev, cmd)
+      if brc != abi.corbel_ok
+        return brc
       end
       erc = dispatch_compute_sw(cs, &env, cmd.arg0, cmd.arg1, cmd.arg2)
       if erc != abi.corbel_ok

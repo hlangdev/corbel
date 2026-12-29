@@ -13,7 +13,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install H toolchain
         run: |
-          curl -fsSL https://h-lang.dev/install.sh | sh
+          mkdir -p "$HOME/.local"
+          curl -fsSL -o "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" \
+            https://github.com/hlangdev/h-lang/releases/download/v0.5.4/h-0.5.4-linux-x86_64.tar.gz
+          echo "167e9da86cec164e488a349bacd5e802d50d399d3ff68a5eec799a2cf5c2e9d0  $RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" -C "$HOME/.local" --strip-components=1
+          rm -f "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Run unit tests
         run: make test

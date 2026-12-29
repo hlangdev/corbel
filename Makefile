@@ -13,6 +13,7 @@ test:
 	$(HLC) test $(BACKEND_FLAGS) -I src tests/corbel_ir_test.hln
 	$(HLC) test $(BACKEND_FLAGS) -I src tests/rdna3_isa_test.hln
 	$(HLC) test $(BACKEND_FLAGS) -I src tests/sw_raster_test.hln
+	$(HLC) test $(BACKEND_FLAGS) -I src tests/tex_format_test.hln
 
 hv-verify:
 	mkdir -p $(BUILD_DIR)/verify $(BUILD_DIR)/verify_tampered

@@ -2,6 +2,8 @@
 # Copyright (c) 2026 buntatoes
 
 import "std/test" as t
+import "std/binary" as binary
+import "blake3" as blake3
 import "abi" as abi
 import "ir" as ir
 import "ir_verify" as ir_verify
@@ -66,4 +68,266 @@ def test_corbel_ir_verifier() -> Void
   b5.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
   l5 = b5.finalize(mod_buf.as_slice, nil)
   t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l5.to_usize), &rep) == ir.ir_err_bad_loop, "unbalanced loop")
+end
+
+def reseal_cbir(buf: Slice[U8], total_len: Usize) -> Void
+  body_len = total_len - ir.ir_seal_bytes
+  d = blake3.hash(buf.slice(0, body_len))
+  i: Usize = 0
+  while i < ir.ir_seal_bytes
+    buf[body_len + i] = d[i]
+    i += 1
+  end
+end
+
+def test_corbel_ir_verifier_hardening() -> Void
+  mod_buf = StaticArray[U8, 4096].zero()
+  rep = ir_verify.CorbelIrReport.zero()
+
+  # Reject NaN, +Inf, and -Inf in the constant pool even with a valid seal.
+  bad_bits = StaticArray[U32, 3].zero()
+  bad_bits[0] = 0x7FC00000
+  bad_bits[1] = 0x7F800000
+  bad_bits[2] = 0xFF800000
+  bi: Usize = 0
+  while bi < 3
+    b = ir.CorbelIrBuilder.zero()
+    b.init(ir.ir_stage_compute, 8, 0, 0, 64)
+    b.set_workgroup(1, 1, 1)
+    c0 = b.add_const_f32(1.0).to_u16
+    b.emit(ir.ir_load_const_f, 0, 0, 0, 0, 0, c0)
+    b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+    ln = b.finalize(mod_buf.as_slice, nil).to_usize
+    hdr = ir.ir_read_header(mod_buf.as_slice.slice(0, ln))
+    binary.put_u32_le(mod_buf.as_slice, ir.ir_const_offset(hdr), bad_bits[bi])
+    reseal_cbir(mod_buf.as_slice, ln)
+    t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, ln), &rep) == ir.ir_err_bad_const, "reject non-finite const")
+    bi += 1
+  end
+
+  # Reject unreachable instructions after ir_end.
+  b_trail = ir.CorbelIrBuilder.zero()
+  b_trail.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_trail.set_workgroup(1, 1, 1)
+  b_trail.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  b_trail.emit(ir.ir_nop, 0, 0, 0, 0, 0, 0)
+  l_trail = b_trail.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_trail), &rep) == ir.ir_err_bad_op, "reject trailing insn after end")
+
+  # Reject missing ir_end.
+  b_noend = ir.CorbelIrBuilder.zero()
+  b_noend.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_noend.set_workgroup(1, 1, 1)
+  b_noend.emit(ir.ir_nop, 0, 0, 0, 0, 0, 0)
+  l_noend = b_noend.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_noend), &rep) == ir.ir_err_missing_end, "reject missing end")
+
+  # Reject ir_store_out_f in compute stage.
+  b_out = ir.CorbelIrBuilder.zero()
+  b_out.init(ir.ir_stage_compute, 8, 0, 1, 64)
+  b_out.set_workgroup(1, 1, 1)
+  ck = b_out.add_const_f32(1.0).to_u16
+  b_out.emit(ir.ir_load_const_f, 0, 0, 0, 0, 0, ck)
+  b_out.emit(ir.ir_store_out_f, 0, 0, 0, 0, 0, 0)
+  b_out.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_out = b_out.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_out), &rep) == ir.ir_err_stage_disallowed, "reject store_out in compute")
+
+  # Reject header input_count / output_count > ir_max_stage_io.
+  b_io = ir.CorbelIrBuilder.zero()
+  b_io.init(ir.ir_stage_fragment, 8, 33, 0, 64)
+  b_io.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_io = b_io.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_io), &rep) == ir.ir_err_bad_slot, "reject input_count > 32")
+
+  b_io2 = ir.CorbelIrBuilder.zero()
+  b_io2.init(ir.ir_stage_fragment, 8, 0, 33, 64)
+  b_io2.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_io2 = b_io2.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_io2), &rep) == ir.ir_err_bad_slot, "reject output_count > 32")
+
+  # Generic CBIR allows buf slots 0..15 and rejects >= 16.
+  b_slot_ok = ir.CorbelIrBuilder.zero()
+  b_slot_ok.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_slot_ok.set_workgroup(1, 1, 1)
+  b_slot_ok.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  b_slot_ok.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 3, 0)
+  b_slot_ok.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_sok = b_slot_ok.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_sok), &rep) == abi.corbel_ok, "buf slot 3 ok")
+
+  b_slot_bad = ir.CorbelIrBuilder.zero()
+  b_slot_bad.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_slot_bad.set_workgroup(1, 1, 1)
+  b_slot_bad.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  b_slot_bad.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 16, 0)
+  b_slot_bad.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_sbad = b_slot_bad.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_sbad), &rep) == ir.ir_err_bad_slot, "buf slot 16 rejected")
+
+  # Nested loops depth 0..3 pass; depth 4 (5 nested) and unmatched end / zero count fail.
+  b_l4 = ir.CorbelIrBuilder.zero()
+  b_l4.init(ir.ir_stage_compute, 8, 0, 0, 1024)
+  b_l4.set_workgroup(1, 1, 1)
+  b_l4.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l4.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l4.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l4.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l4.emit(ir.ir_nop, 0, 0, 0, 0, 0, 0)
+  b_l4.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l4.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l4.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l4.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l4.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_l4 = b_l4.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_l4), &rep) == abi.corbel_ok, "loop nesting 0..3 ok")
+
+  b_l5 = ir.CorbelIrBuilder.zero()
+  b_l5.init(ir.ir_stage_compute, 8, 0, 0, 1024)
+  b_l5.set_workgroup(1, 1, 1)
+  b_l5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l5.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b_l5.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l5.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l5.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l5.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l5.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_l5.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_l5 = b_l5.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_l5), &rep) == ir.ir_err_bad_loop, "loop nesting > 3 rejected")
+
+  b_lend = ir.CorbelIrBuilder.zero()
+  b_lend.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_lend.set_workgroup(1, 1, 1)
+  b_lend.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_lend.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_lend = b_lend.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_lend), &rep) == ir.ir_err_bad_loop, "unmatched loop_end rejected")
+
+  b_lzero = ir.CorbelIrBuilder.zero()
+  b_lzero.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_lzero.set_workgroup(1, 1, 1)
+  b_lzero.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 0)
+  b_lzero.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b_lzero.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_lz = b_lzero.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_lz), &rep) == ir.ir_err_bad_loop, "zero-trip loop rejected")
+
+  # Out-of-bounds register and sample_tex vec4 dest overflow.
+  b_reg = ir.CorbelIrBuilder.zero()
+  b_reg.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  b_reg.set_workgroup(1, 1, 1)
+  b_reg.emit(ir.ir_load_const_u, 8, 0, 0, 0, 0, 1)
+  b_reg.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_reg = b_reg.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_reg), &rep) == ir.ir_err_bad_reg, "reg >= max_regs rejected")
+
+  b_tex = ir.CorbelIrBuilder.zero()
+  b_tex.init(ir.ir_stage_fragment, 8, 0, 0, 64)
+  cu = b_tex.add_const_f32(0.5).to_u16
+  b_tex.emit(ir.ir_load_const_f, 0, 0, 0, 0, 0, cu)
+  b_tex.emit(ir.ir_sample_tex, 5, 0, 0, 0, 0, 0)
+  b_tex.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_tex = b_tex.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, l_tex), &rep) == ir.ir_err_bad_reg, "sample_tex dst+4 overflow rejected")
+end
+
+def approx_eq(a: F32, b: F32) -> Bool
+  d = a - b
+  if d < 0.0 d = -d end
+  d < 0.0001
+end
+
+def test_corbel_ir_constant_folding() -> Void
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 24, 1, 0, 512)
+  b.set_workgroup(32, 1, 1)
+  c_neg3 = b.add_const_f32(-3.25).to_u16
+  c_two = b.add_const_f32(2.0).to_u16
+  c_zero = b.add_const_f32(0.0).to_u16
+  c_ten = b.add_const_f32(10.0).to_u16
+  c_huge = b.add_const_f32(abi.unpack_f32(0x7F000000)).to_u16
+
+  # 0: tid, 1: -3.25, 2: 2.0, 3: 0.0, 4: 10.0, 5: 1e38
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 1, 0, 0, 0, 0, c_neg3)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, c_two)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, c_zero)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, c_ten)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, c_huge)
+  # Pure folds (insns 6..18):
+  b.emit(ir.ir_abs_f, 6, 1, 0, 0, 0, 0)       # 6: 3.25
+  b.emit(ir.ir_neg_f, 7, 2, 0, 0, 0, 0)       # 7: -2.0
+  b.emit(ir.ir_add_f, 8, 6, 2, 0, 0, 0)       # 8: 5.25
+  b.emit(ir.ir_floor_f, 9, 1, 0, 0, 0, 0)     # 9: -4.0
+  b.emit(ir.ir_fract_f, 10, 6, 0, 0, 0, 0)    # 10: 0.25
+  b.emit(ir.ir_clamp_f, 11, 8, 3, 2, 0, 0)    # 11: clamp(5.25, 0, 2) = 2.0
+  b.emit(ir.ir_min_f, 12, 8, 4, 0, 0, 0)      # 12: 5.25
+  b.emit(ir.ir_max_f, 13, 7, 2, 0, 0, 0)      # 13: 2.0
+  b.emit(ir.ir_cmp_gt_f, 14, 8, 2, 0, 0, 0)   # 14: 1
+  b.emit(ir.ir_select_f, 15, 4, 2, 14, 0, 0)  # 15: 10.0
+  b.emit(ir.ir_load_const_u, 16, 0, 0, 0, 0, 3)
+  b.emit(ir.ir_load_const_u, 17, 0, 0, 0, 0, 5)
+  b.emit(ir.ir_add_u, 18, 16, 17, 0, 0, 0)    # 18: 8
+  # Non-folding safety guards (insns 19..20):
+  b.emit(ir.ir_div_f, 19, 2, 3, 0, 0, 0)      # 19: div by 0 preserved
+  b.emit(ir.ir_mul_f, 20, 5, 4, 0, 0, 0)      # 20: Inf overflow preserved
+  # Loop: r21 is loop-carried (must NOT fold); r22 uses loop-invariant r2 + r4 (folds!).
+  b.emit(ir.ir_mov_f, 21, 2, 0, 0, 0, 0)      # 21: r21 = 2.0
+  b.emit(ir.ir_load_param_f, 23, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 3)
+  b.emit(ir.ir_add_f, 21, 21, 2, 0, 0, 0)     # 24: NOT folded (loop-killed)
+  b.emit(ir.ir_mul_f, 22, 2, 4, 0, 0, 0)      # 25: folded to 20.0
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 21, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  src_buf = StaticArray[U8, 4096].zero()
+  out_buf = StaticArray[U8, 4096].zero()
+  slen = b.finalize(src_buf.as_slice, nil).to_usize
+  out_len: Usize = 0
+  folded: U32 = 0
+  rc = ir.fold_corbel_ir_constants(src_buf.as_slice.slice(0, slen), out_buf.as_slice, &out_len, &folded)
+  t.assert(rc == abi.corbel_ok, "fold ok")
+  t.assert(folded == 12, "expected 12 folded insns")
+
+  rep = ir_verify.CorbelIrReport.zero()
+  t.assert(ir_verify.verify_corbel_ir(out_buf.as_slice.slice(0, out_len), &rep) == abi.corbel_ok, "folded ir verifies")
+  ohdr = ir.ir_read_header(out_buf.as_slice.slice(0, out_len))
+
+  i6 = ir.ir_read_insn(out_buf.as_slice, 32 + 6 * 8)
+  t.assert(i6.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i6.imm16), 3.25), "abs folded")
+  i8 = ir.ir_read_insn(out_buf.as_slice, 32 + 8 * 8)
+  t.assert(i8.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i8.imm16), 5.25), "add folded")
+  i9 = ir.ir_read_insn(out_buf.as_slice, 32 + 9 * 8)
+  t.assert(i9.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i9.imm16), -4.0), "floor folded")
+  i10 = ir.ir_read_insn(out_buf.as_slice, 32 + 10 * 8)
+  t.assert(i10.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i10.imm16), 0.25), "fract folded")
+  i11 = ir.ir_read_insn(out_buf.as_slice, 32 + 11 * 8)
+  t.assert(i11.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i11.imm16), 2.0), "clamp folded")
+  i14 = ir.ir_read_insn(out_buf.as_slice, 32 + 14 * 8)
+  t.assert(i14.op == ir.ir_load_const_u && i14.imm16 == 1, "cmp_gt_f folded")
+  i15 = ir.ir_read_insn(out_buf.as_slice, 32 + 15 * 8)
+  t.assert(i15.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i15.imm16), 10.0), "select_f folded")
+  i18 = ir.ir_read_insn(out_buf.as_slice, 32 + 18 * 8)
+  t.assert(i18.op == ir.ir_load_const_u && i18.imm16 == 8, "add_u folded")
+  i19 = ir.ir_read_insn(out_buf.as_slice, 32 + 19 * 8)
+  t.assert(i19.op == ir.ir_div_f, "div by zero preserved")
+  i20 = ir.ir_read_insn(out_buf.as_slice, 32 + 20 * 8)
+  t.assert(i20.op == ir.ir_mul_f, "inf overflow preserved")
+  i22 = ir.ir_read_insn(out_buf.as_slice, 32 + 22 * 8)
+  t.assert(i22.op == ir.ir_load_param_f, "param preserved")
+  i24 = ir.ir_read_insn(out_buf.as_slice, 32 + 24 * 8)
+  t.assert(i24.op == ir.ir_add_f, "loop-carried add preserved")
+  i25 = ir.ir_read_insn(out_buf.as_slice, 32 + 25 * 8)
+  t.assert(i25.op == ir.ir_load_const_f && approx_eq(ir.ir_read_const_f32(out_buf.as_slice, ohdr, i25.imm16), 20.0), "loop-invariant mul folded")
+
+  # Reject small output buffer and tampered seal.
+  tiny = StaticArray[U8, 32].zero()
+  t.assert(ir.fold_corbel_ir_constants(src_buf.as_slice.slice(0, slen), tiny.as_slice, nil, nil) == abi.corbel_err_full, "tiny out_buf rejected")
+  src_buf[35] = src_buf[35] ^ 1
+  t.assert(ir.fold_corbel_ir_constants(src_buf.as_slice.slice(0, slen), out_buf.as_slice, nil, nil) == ir.ir_err_bad_seal, "tampered seal rejected")
 end

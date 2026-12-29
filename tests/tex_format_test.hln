@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as t
+import "abi" as abi
+import "tex_format" as tf
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def test_f16_special_and_subnormals() -> Void
+  # Exact zeros (preserving sign bit).
+  pos_zero = tf.f32_to_f16_bits(0.0)
+  neg_zero = tf.f32_to_f16_bits(abi.unpack_f32(0x80000000))
+  t.assert(pos_zero == 0x0000, "+0.0 -> 0x0000")
+  t.assert(neg_zero == 0x8000, "-0.0 -> 0x8000")
+  t.assert(abi.pack_f32(tf.f16_bits_to_f32(0x0000)) == 0x00000000, "0x0000 -> +0.0")
+  t.assert(abi.pack_f32(tf.f16_bits_to_f32(0x8000)) == 0x80000000, "0x8000 -> -0.0")
+
+  # Smallest and largest positive subnormals.
+  min_sub: F32 = abi.unpack_f32(0x33800000) # 2^-24
+  t.assert(tf.f32_to_f16_bits(min_sub) == 0x0001, "2^-24 -> 0x0001")
+  t.assert(abi.pack_f32(tf.f16_bits_to_f32(0x0001)) == 0x33800000, "0x0001 -> 2^-24")
+  t.assert(tf.f32_to_f16_bits(-min_sub) == 0x8001, "-2^-24 -> 0x8001")
+  t.assert(abi.pack_f32(tf.f16_bits_to_f32(0x8001)) == 0xB3800000, "0x8001 -> -2^-24")
+
+  # Round-to-nearest-even at 2^-25 halfway point (0 is even; strictly above rounds up).
+  half_min_sub: F32 = abi.unpack_f32(0x33000000) # 2^-25
+  just_above_half: F32 = abi.unpack_f32(0x33000001)
+  t.assert(tf.f32_to_f16_bits(half_min_sub) == 0x0000, "2^-25 ties to even 0")
+  t.assert(tf.f32_to_f16_bits(just_above_half) == 0x0001, "above 2^-25 rounds to 0x0001")
+
+  # Largest subnormal (0x03FF = 1023 * 2^-24) and smallest normal (0x0400 = 2^-14).
+  max_sub = tf.f16_bits_to_f32(0x03FF)
+  t.assert(tf.f32_to_f16_bits(max_sub) == 0x03FF, "max subnormal round-trip")
+  min_norm = tf.f16_bits_to_f32(0x0400)
+  t.assert(abi.pack_f32(min_norm) == 0x38800000, "0x0400 -> 2^-14")
+  t.assert(tf.f32_to_f16_bits(min_norm) == 0x0400, "2^-14 -> 0x0400")
+
+  # Known normals and max finite (65504.0).
+  t.assert(tf.f32_to_f16_bits(1.0) == 0x3C00, "1.0 -> 0x3C00")
+  t.assert(tf.f32_to_f16_bits(-2.0) == 0xC000, "-2.0 -> 0xC000")
+  t.assert(tf.f32_to_f16_bits(0.5) == 0x3800, "0.5 -> 0x3800")
+  t.assert(tf.f32_to_f16_bits(65504.0) == 0x7BFF, "65504.0 -> 0x7BFF")
+  t.assert(tf.f16_bits_to_f32(0x7BFF) == 65504.0, "0x7BFF -> 65504.0")
+
+  # Overflow threshold (65520.0 ties to Inf; 65536.0 -> Inf).
+  t.assert(tf.f32_to_f16_bits(65520.0) == 0x7C00, "65520.0 ties to even +Inf")
+  t.assert(tf.f32_to_f16_bits(-65520.0) == 0xFC00, "-65520.0 ties to even -Inf")
+
+  # Round-to-nearest-even on normal mantissa tie (1.0 + 2^-11 is exact midpoint between 0x3C00 and 0x3C01).
+  mid_even = abi.unpack_f32(0x3F801000) # 1.0 + 2^-11 -> ties to 0x3C00 (even)
+  mid_odd = abi.unpack_f32(0x3F803000)  # 1.0 + 3*2^-11 -> ties to 0x3C02 (even)
+  t.assert(tf.f32_to_f16_bits(mid_even) == 0x3C00, "normal tie down to even")
+  t.assert(tf.f32_to_f16_bits(mid_odd) == 0x3C02, "normal tie up to even")
+
+  # Infinities and NaNs.
+  pos_inf = abi.unpack_f32(0x7F800000)
+  neg_inf = abi.unpack_f32(0xFF800000)
+  qnan = abi.unpack_f32(0x7FC01234)
+  snan_low = abi.unpack_f32(0x7F800001)
+  t.assert(tf.f32_to_f16_bits(pos_inf) == 0x7C00, "+Inf -> 0x7C00")
+  t.assert(tf.f32_to_f16_bits(neg_inf) == 0xFC00, "-Inf -> 0xFC00")
+  t.assert(tf.f32_is_inf(tf.f16_bits_to_f32(0x7C00)), "0x7C00 -> +Inf")
+  t.assert(tf.f32_is_inf(tf.f16_bits_to_f32(0xFC00)), "0xFC00 -> -Inf")
+  t.assert(tf.f32_is_nan(tf.f16_bits_to_f32(tf.f32_to_f16_bits(qnan))), "qNaN round-trips as NaN")
+  t.assert(tf.f32_is_nan(tf.f16_bits_to_f32(tf.f32_to_f16_bits(snan_low))), "low-payload NaN stays NaN")
+
+  # Exhaustive round-trip over every finite non-NaN binary16 codepoint.
+  code: U32 = 0
+  while code < 65536
+    h = code.to_u16
+    exp16 = (code >> 10) & 0x1F
+    mant16 = code & 0x03FF
+    f = tf.f16_bits_to_f32(h)
+    back = tf.f32_to_f16_bits(f)
+    if exp16 == 0x1F && mant16 != 0
+      t.assert((back & 0x7C00) == 0x7C00 && (back & 0x03FF) != 0, "NaN stays NaN")
+    else
+      t.assert(back == h, "exact f16->f32->f16 round-trip")
+    end
+    code += 1
+  end
+
+  # Clamped conversion prevents NaN/Inf leakage.
+  t.assert(tf.f32_to_f16_bits_clamped(qnan) == 0x0000, "clamped NaN -> 0")
+  t.assert(tf.f32_to_f16_bits_clamped(pos_inf) == 0x7BFF, "clamped +Inf -> 65504")
+  t.assert(tf.f32_to_f16_bits_clamped(neg_inf) == 0xFBFF, "clamped -Inf -> -65504")
+  t.assert(tf.f32_to_f16_bits_clamped(65505.0) == 0x7BFF, "clamped 65505 -> 65504")
+  t.assert(tf.f32_to_f16_bits_clamped(-65505.0) == 0xFBFF, "clamped -65505 -> -65504")
+end
+
+def test_srgb_and_buffer_conversions() -> Void
+  t.assert(tf.srgb_to_linear_f32(0.0) == 0.0, "sRGB 0 -> linear 0")
+  t.assert(tf.srgb_to_linear_f32(1.0) == 1.0, "sRGB 1 -> linear 1")
+  t.assert(tf.linear_to_srgb_f32(0.0) == 0.0, "linear 0 -> sRGB 0")
+  t.assert(tf.linear_to_srgb_f32(1.0) == 1.0, "linear 1 -> sRGB 1")
+
+  # Strict clamping without NaN propagation.
+  qnan = abi.unpack_f32(0x7FC00000)
+  t.assert(tf.srgb_to_linear_f32(qnan) == 0.0, "sRGB NaN -> 0")
+  t.assert(tf.linear_to_srgb_f32(qnan) == 0.0, "linear NaN -> 0")
+  t.assert(tf.srgb_to_linear_f32(-0.5) == 0.0, "sRGB neg clamp")
+  t.assert(tf.srgb_to_linear_f32(2.5) == 1.0, "sRGB hi clamp")
+  t.assert(tf.linear_to_srgb_f32(-1.0) == 0.0, "linear neg clamp")
+  t.assert(tf.linear_to_srgb_f32(4.0) == 1.0, "linear hi clamp")
+
+  # Mid-gray IEC 61966-2-1 spot check (0.5 sRGB ~ 0.214041 linear).
+  lin_mid = tf.srgb_to_linear_f32(0.5)
+  t.assert(abs_f32(lin_mid - 0.21404114) < 0.00001, "sRGB 0.5 -> linear ~0.21404")
+
+  # Exact 0-ULP round-trip across all 256 sRGB byte values.
+  b: U32 = 0
+  while b < 256
+    sb = b.to_u8
+    lin = tf.srgb_u8_to_linear_f32(sb)
+    t.assert(tf.f32_is_finite(lin) && lin >= 0.0 && lin <= 1.0, "linear in [0,1]")
+    back_b = tf.linear_f32_to_srgb_u8(lin)
+    t.assert(back_b == sb, "sRGB u8 exact round-trip")
+    b += 1
+  end
+
+  # Continuous round-trip error bound across [0, 1].
+  step: U32 = 0
+  max_err: F32 = 0.0
+  while step <= 1000
+    x = step.to_f32 / 1000.0
+    rt = tf.linear_to_srgb_f32(tf.srgb_to_linear_f32(x))
+    err = abs_f32(rt - x)
+    if err > max_err
+      max_err = err
+    end
+    step += 1
+  end
+  t.assert(max_err < 0.000002, "sRGB float round-trip error < 2e-6")
+
+  # RGBA8 <-> RGBA32F <-> RGBA16F buffer conversions with NaN/Inf clamping.
+  src8 = StaticArray[U8, 8].zero()
+  src8[0] = 0
+  src8[1] = 128
+  src8[2] = 255
+  src8[3] = 64
+  src8[4] = 10
+  src8[5] = 200
+  src8[6] = 32
+  src8[7] = 255
+
+  buf32 = StaticArray[F32, 8].zero()
+  buf16 = StaticArray[U16, 8].zero()
+  out8 = StaticArray[U8, 8].zero()
+  t.assert(tf.rgba8_srgb_to_linear_rgba32f(src8.as_slice, buf32.as_slice, 2) == abi.corbel_ok, "srgb8->32f")
+  t.assert(tf.linear_rgba32f_to_rgba8_srgb(buf32.as_slice, out8.as_slice, 2) == abi.corbel_ok, "32f->srgb8")
+  k: Usize = 0
+  while k < 8
+    t.assert(out8[k] == src8[k], "srgb8->32f->srgb8 exact")
+    k += 1
+  end
+
+  t.assert(tf.rgba8_srgb_to_linear_rgba16f(src8.as_slice, buf16.as_slice, 2) == abi.corbel_ok, "srgb8->16f")
+  t.assert(tf.linear_rgba16f_to_rgba8_srgb(buf16.as_slice, out8.as_slice, 2) == abi.corbel_ok, "16f->srgb8")
+  k = 0
+  while k < 8
+    diff = out8[k].to_i32 - src8[k].to_i32
+    if diff < 0 diff = -diff end
+    t.assert(diff <= 1, "srgb8->16f->srgb8 within 1 LSB")
+    k += 1
+  end
+
+  # Unorm round-trip and NaN/over-range clamping.
+  t.assert(tf.rgba8_unorm_to_rgba32f(src8.as_slice, buf32.as_slice, 2) == abi.corbel_ok, "unorm8->32f")
+  t.assert(tf.rgba32f_to_rgba8_unorm(buf32.as_slice, out8.as_slice, 2) == abi.corbel_ok, "32f->unorm8")
+  k = 0
+  while k < 8
+    t.assert(out8[k] == src8[k], "unorm8 exact round-trip")
+    k += 1
+  end
+
+  buf32[0] = qnan
+  buf32[1] = abi.unpack_f32(0x7F800000)
+  buf32[2] = abi.unpack_f32(0xFF800000)
+  buf32[3] = 1.5
+  t.assert(tf.rgba32f_to_rgba8_unorm(buf32.as_slice, out8.as_slice, 1) == abi.corbel_ok, "clamp unorm")
+  t.assert(out8[0] == 0 && out8[1] == 255 && out8[2] == 0 && out8[3] == 255, "NaN/Inf clamped")
+  t.assert(tf.rgba32f_to_rgba16f(buf32.as_slice, buf16.as_slice, 1) == abi.corbel_ok, "32f->16f clamped")
+  t.assert(buf16[0] == 0x0000 && buf16[1] == 0x7BFF && buf16[2] == 0xFBFF, "32f->16f no NaN/Inf")
+
+  # Short buffer rejection.
+  tiny8 = StaticArray[U8, 4].zero()
+  t.assert(tf.rgba8_unorm_to_rgba32f(tiny8.as_slice, buf32.as_slice, 2) == abi.corbel_err_bounds, "short src rejected")
+  t.assert(tf.rgba8_srgb_to_linear_rgba16f(src8.as_slice, buf16.as_slice, 3) == abi.corbel_err_bounds, "short dst rejected")
+end
+
+def test_porter_duff_identities() -> Void
+  qnan = abi.unpack_f32(0x7FC00000)
+  pos_inf = abi.unpack_f32(0x7F800000)
+
+  p_zero = tf.premultiply_rgba(tf.TexRgba32F.new(pos_inf, 0.8, qnan, 0.0))
+  t.assert(p_zero.r == 0.0 && p_zero.g == 0.0 && p_zero.b == 0.0 && p_zero.a == 0.0, "alpha 0 premult yields 0")
+
+  p_nan_a = tf.premultiply_rgba(tf.TexRgba32F.new(0.5, 0.5, 0.5, qnan))
+  t.assert(p_nan_a.r == 0.0 && p_nan_a.a == 0.0, "NaN alpha premult yields 0")
+
+  p_half = tf.premultiply_rgba(tf.TexRgba32F.new(1.0, 0.4, 0.2, 0.5))
+  t.assert(abs_f32(p_half.r - 0.5) < 0.00001 && abs_f32(p_half.g - 0.2) < 0.00001 && abs_f32(p_half.b - 0.1) < 0.00001 && p_half.a == 0.5, "half premult")
+
+  clear = tf.TexRgba32F.new(0.0, 0.0, 0.0, 0.0)
+  opaque = tf.premultiply_rgba(tf.TexRgba32F.new(0.2, 0.6, 0.8, 1.0))
+  mid_a = tf.premultiply_rgba(tf.TexRgba32F.new(1.0, 0.0, 0.0, 0.5))
+  mid_b = tf.premultiply_rgba(tf.TexRgba32F.new(0.0, 1.0, 0.0, 0.4))
+  mid_c = tf.premultiply_rgba(tf.TexRgba32F.new(0.0, 0.0, 1.0, 0.6))
+
+  # Identity: clear over dst == dst; src over clear == src; opaque over dst == opaque.
+  r1 = tf.composite_over_rgba(clear, mid_a)
+  t.assert(abs_f32(r1.r - mid_a.r) < 0.00001 && abs_f32(r1.a - mid_a.a) < 0.00001, "clear over dst")
+  r2 = tf.composite_over_rgba(mid_a, clear)
+  t.assert(abs_f32(r2.r - mid_a.r) < 0.00001 && abs_f32(r2.a - mid_a.a) < 0.00001, "src over clear")
+  r3 = tf.composite_over_rgba(opaque, tf.TexRgba32F.new(pos_inf, qnan, 0.1, 0.5))
+  t.assert(r3.r == opaque.r && r3.g == opaque.g && r3.b == opaque.b && r3.a == 1.0, "opaque over dst")
+
+  # Associativity: (A over B) over C == A over (B over C).
+  lhs = tf.composite_over_rgba(tf.composite_over_rgba(mid_a, mid_b), mid_c)
+  rhs = tf.composite_over_rgba(mid_a, tf.composite_over_rgba(mid_b, mid_c))
+  t.assert(abs_f32(lhs.r - rhs.r) < 0.00001, "over assoc r")
+  t.assert(abs_f32(lhs.g - rhs.g) < 0.00001, "over assoc g")
+  t.assert(abs_f32(lhs.b - rhs.b) < 0.00001, "over assoc b")
+  t.assert(abs_f32(lhs.a - rhs.a) < 0.00001, "over assoc a")
+end
+
+def test_mipmap_downsample_2x2() -> Void
+  # Even 4x4 -> 2x2 exact box averages.
+  src4 = StaticArray[F32, 64].zero()
+  # Top-left 2x2: red values 1, 2, 3, 4 -> mean 2.5
+  src4[0] = 1.0
+  src4[4] = 2.0
+  src4[16] = 3.0
+  src4[20] = 4.0
+  # Bottom-right 2x2: alpha values 0.2, 0.4, 0.6, 0.8 -> mean 0.5
+  src4[43] = 0.2
+  src4[47] = 0.4
+  src4[59] = 0.6
+  src4[63] = 0.8
+  # Include a NaN in top-right quadrant to confirm sanitization.
+  src4[8] = abi.unpack_f32(0x7FC00000)
+
+  dst2 = StaticArray[F32, 16].zero()
+  rc = tf.downsample_2x2_rgba32f(src4.as_slice, 4, 4, dst2.as_slice, 2, 2)
+  t.assert(rc == abi.corbel_ok, "4x4->2x2 ok")
+  t.assert(abs_f32(dst2[0] - 2.5) < 0.00001, "top-left box r == 2.5")
+  t.assert(tf.f32_is_finite(dst2[4]) && dst2[4] == 0.0, "NaN texel sanitized")
+  t.assert(abs_f32(dst2[15] - 0.5) < 0.00001, "bottom-right box a == 0.5")
+
+  # Odd 3x3 -> 1x1 averages all 9 texels (trailing row and column preserved).
+  src3 = StaticArray[F32, 36].zero()
+  i: Usize = 0
+  while i < 9
+    src3[i * 4 + 0] = (i + 1).to_f32
+    src3[i * 4 + 3] = 1.0
+    i += 1
+  end
+  dst1 = StaticArray[F32, 4].zero()
+  t.assert(tf.downsample_2x2_rgba32f(src3.as_slice, 3, 3, dst1.as_slice, 1, 1) == abi.corbel_ok, "3x3->1x1 ok")
+  t.assert(abs_f32(dst1[0] - 5.0) < 0.00001 && abs_f32(dst1[3] - 1.0) < 0.00001, "3x3 mean of 1..9 is 5")
+
+  # Odd 5x4 -> 2x2: dx=0 averages 2x2, dx=1 folds trailing column (3x2).
+  src5x4 = StaticArray[F32, 80].zero()
+  y: Usize = 0
+  while y < 4
+    x: Usize = 0
+    while x < 5
+      off = (y * 5 + x) * 4
+      src5x4[off + 0] = x.to_f32
+      src5x4[off + 3] = 1.0
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(tf.downsample_2x2_rgba32f(src5x4.as_slice, 5, 4, dst2.as_slice, 2, 2) == abi.corbel_ok, "5x4->2x2 ok")
+  t.assert(abs_f32(dst2[0] - 0.5) < 0.00001 && abs_f32(dst2[4] - 3.0) < 0.00001, "5x4 odd col mean")
+
+  # Degenerate 1x4 -> 1x2 averages vertically only.
+  src1x4 = StaticArray[F32, 16].zero()
+  src1x4[0] = 1.0
+  src1x4[4] = 3.0
+  src1x4[8] = 5.0
+  src1x4[12] = 7.0
+  dst1x2 = StaticArray[F32, 8].zero()
+  t.assert(tf.downsample_2x2_rgba32f(src1x4.as_slice, 1, 4, dst1x2.as_slice, 1, 2) == abi.corbel_ok, "1x4->1x2 ok")
+  t.assert(abs_f32(dst1x2[0] - 2.0) < 0.00001 && abs_f32(dst1x2[4] - 6.0) < 0.00001, "1x4 vertical box")
+
+  # Degenerate 1x1 -> 1x1 copy.
+  src1 = StaticArray[F32, 4].zero()
+  src1[0] = 0.25
+  src1[1] = 0.5
+  src1[2] = 0.75
+  src1[3] = 1.0
+  t.assert(tf.downsample_2x2_rgba32f(src1.as_slice, 1, 1, dst1.as_slice, 1, 1) == abi.corbel_ok, "1x1->1x1 ok")
+  t.assert(dst1[0] == 0.25 && dst1[1] == 0.5 && dst1[2] == 0.75 && dst1[3] == 1.0, "1x1 copy exact")
+
+  # Reject invalid dims and short buffers.
+  t.assert(tf.downsample_2x2_rgba32f(src4.as_slice, 0, 4, dst2.as_slice, 1, 2) == abi.corbel_err_invalid_arg, "zero width rejected")
+  t.assert(tf.downsample_2x2_rgba32f(src4.as_slice, 4, 4, dst2.as_slice, 3, 2) == abi.corbel_err_invalid_arg, "bad dst_w rejected")
+  t.assert(tf.downsample_2x2_rgba32f(src3.as_slice, 4, 4, dst2.as_slice, 2, 2) == abi.corbel_err_bounds, "short src rejected")
+  t.assert(tf.downsample_2x2_rgba32f(src4.as_slice, 4, 4, dst1.as_slice, 2, 2) == abi.corbel_err_bounds, "short dst rejected")
+  # Overflow-safe dimension check.
+  t.assert(tf.downsample_2x2_rgba32f(src4.as_slice, 0x10000, 0x10000, dst2.as_slice, 0x8000, 0x8000) == abi.corbel_err_bounds, "huge dims rejected")
+end

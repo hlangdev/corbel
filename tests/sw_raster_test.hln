@@ -94,3 +94,247 @@ def test_sw_compute_ir() -> Void
   t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 8)) - 9.0) < 0.001, "out[2] == 9")
   t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(data.as_slice, 12)) - 11.0) < 0.001, "out[3] == 11")
 end
+
+def vec3_near(a: sw.SwVec3, b: sw.SwVec3, eps: F32) -> Bool
+  sw.f32_abs(a.x - b.x) <= eps && sw.f32_abs(a.y - b.y) <= eps && sw.f32_abs(a.z - b.z) <= eps
+end
+
+def vec3_nonneg_finite(a: sw.SwVec3) -> Bool
+  sw.f32_is_finite(a.x) && sw.f32_is_finite(a.y) && sw.f32_is_finite(a.z) && a.x >= 0.0 && a.y >= 0.0 && a.z >= 0.0
+end
+
+def test_brdf_reciprocity_bounds_and_safety() -> Void
+  # Verify pow/log2/exp2 accuracy used by Blinn-Phong.
+  t.assert(sw.f32_abs(sw.f32_pow_nonneg(0.5, 2.0) - 0.25) < 0.0001, "pow 0.5^2")
+  t.assert(sw.f32_abs(sw.f32_pow_nonneg(0.8, 32.0) - 0.00079228) < 0.00001, "pow 0.8^32")
+  t.assert(sw.f32_pow_nonneg(0.0, 16.0) == 0.0, "pow 0^16")
+  t.assert(sw.f32_pow_nonneg(1.0, 64.0) == 1.0, "pow 1^64")
+
+  n = sw.SwVec3.new(0.0, 0.0, 1.0)
+  l1 = sw.SwVec3.new(0.4, -0.2, 0.89)
+  v1 = sw.SwVec3.new(-0.3, 0.5, 0.81)
+  l2 = sw.SwVec3.new(0.95, 0.1, 0.15)
+  v2 = sw.SwVec3.new(-0.92, -0.1, 0.20)
+  diff = sw.SwVec3.new(0.6, 0.3, 0.2)
+  spec = sw.SwVec3.new(0.25, 0.25, 0.25)
+  alb = sw.SwVec3.new(0.7, 0.4, 0.2)
+
+  # Blinn-Phong Helmholtz reciprocity and non-negativity.
+  bp_lv = sw.brdf_blinn_phong(n, l1, v1, diff, spec, 32.0)
+  bp_vl = sw.brdf_blinn_phong(n, v1, l1, diff, spec, 32.0)
+  t.assert(vec3_nonneg_finite(bp_lv), "bp nonneg finite")
+  t.assert(vec3_near(bp_lv, bp_vl, 0.000001), "bp reciprocity")
+  t.assert(bp_lv.x > bp_lv.y && bp_lv.y > bp_lv.z, "bp spectral order")
+
+  bp_g_lv = sw.brdf_blinn_phong(n, l2, v2, diff, spec, 64.0)
+  bp_g_vl = sw.brdf_blinn_phong(n, v2, l2, diff, spec, 64.0)
+  t.assert(vec3_nonneg_finite(bp_g_lv), "bp grazing nonneg")
+  t.assert(vec3_near(bp_g_lv, bp_g_vl, 0.000001), "bp grazing reciprocity")
+
+  # Below-horizon directions evaluate to zero.
+  below = sw.SwVec3.new(0.0, 0.5, -0.1)
+  bp_back = sw.brdf_blinn_phong(n, below, v1, diff, spec, 16.0)
+  t.assert(bp_back.x == 0.0 && bp_back.y == 0.0 && bp_back.z == 0.0, "bp below horizon zero")
+
+  # Cook-Torrance Helmholtz reciprocity (dielectric and conductor).
+  ct_d_lv = sw.brdf_cook_torrance(n, l1, v1, alb, 0.35, 0.0)
+  ct_d_vl = sw.brdf_cook_torrance(n, v1, l1, alb, 0.35, 0.0)
+  t.assert(vec3_nonneg_finite(ct_d_lv), "ct dielectric nonneg")
+  t.assert(vec3_near(ct_d_lv, ct_d_vl, 0.000001), "ct dielectric reciprocity")
+
+  ct_m_lv = sw.brdf_cook_torrance(n, l2, v2, alb, 0.2, 1.0)
+  ct_m_vl = sw.brdf_cook_torrance(n, v2, l2, alb, 0.2, 1.0)
+  t.assert(vec3_nonneg_finite(ct_m_lv), "ct metal nonneg")
+  t.assert(vec3_near(ct_m_lv, ct_m_vl, 0.000001), "ct metal reciprocity")
+
+  # Grazing-angle Fresnel bounds and monotonicity.
+  f_norm = sw.fresnel_schlick_scalar(1.0, 0.04)
+  f_mid = sw.fresnel_schlick_scalar(0.5, 0.04)
+  f_graze = sw.fresnel_schlick_scalar(0.0, 0.04)
+  t.assert(sw.f32_abs(f_norm - 0.04) < 0.00001, "fresnel normal == f0")
+  t.assert(f_mid >= 0.04 && f_mid <= 1.0 && f_mid > f_norm, "fresnel mid bounded")
+  t.assert(sw.f32_abs(f_graze - 1.0) < 0.00001, "fresnel grazing == 1")
+  f_neg = sw.fresnel_schlick_scalar(-0.5, 0.04)
+  t.assert(sw.f32_abs(f_neg - 1.0) < 0.00001, "fresnel negative cos clamped")
+
+  # Smith G1 and Trowbridge-Reitz NDF bounds.
+  g_zero = sw.smith_g1_ggx(0.0, 0.5)
+  g_mid = sw.smith_g1_ggx(0.5, 0.5)
+  g_one = sw.smith_g1_ggx(1.0, 0.5)
+  t.assert(g_zero == 0.0, "smith g1 zero")
+  t.assert(g_mid > 0.0 && g_mid <= 1.0, "smith g1 mid bounded")
+  t.assert(sw.f32_abs(g_one - 1.0) < 0.00001, "smith g1 normal == 1")
+  t.assert(sw.ndf_trowbridge_reitz(1.0, 0.5) > sw.ndf_trowbridge_reitz(0.5, 0.5), "tr ndf peak at normal")
+
+  # NaN and zero-normal safety.
+  nan = abi.unpack_f32(0x7FC00000)
+  zero_v = sw.SwVec3.new(0.0, 0.0, 0.0)
+  nan_v = sw.SwVec3.new(nan, 0.0, 1.0)
+  all_nan = sw.SwVec3.new(nan, nan, nan)
+  t.assert(vec3_near(sw.brdf_blinn_phong(zero_v, l1, v1, diff, spec, 32.0), zero_v, 0.0), "bp zero normal safe")
+  t.assert(vec3_near(sw.brdf_blinn_phong(nan_v, l1, v1, diff, spec, 32.0), zero_v, 0.0), "bp nan normal safe")
+  bp_nan_p = sw.brdf_blinn_phong(n, l1, v1, nan_v, nan_v, nan)
+  t.assert(vec3_nonneg_finite(bp_nan_p) && bp_nan_p.x == 0.0, "bp partial nan params safe")
+  t.assert(vec3_near(sw.brdf_blinn_phong(n, l1, v1, all_nan, all_nan, nan), zero_v, 0.0), "bp all nan params safe")
+  t.assert(vec3_near(sw.brdf_cook_torrance(zero_v, l1, v1, alb, 0.5, 0.0), zero_v, 0.0), "ct zero normal safe")
+  t.assert(vec3_near(sw.brdf_cook_torrance(nan_v, l1, v1, alb, 0.5, 0.0), zero_v, 0.0), "ct nan normal safe")
+  t.assert(vec3_near(sw.brdf_cook_torrance(n, below, v1, alb, 0.4, 0.0), zero_v, 0.0), "ct below horizon zero")
+  ct_nan_p = sw.brdf_cook_torrance(n, l1, v1, alb, nan, nan)
+  t.assert(vec3_nonneg_finite(ct_nan_p), "ct nan rough/metal safe")
+  t.assert(vec3_nonneg_finite(sw.brdf_cook_torrance(n, l1, v1, all_nan, 0.0, 2.0)), "ct nan albedo and clamped params safe")
+  t.assert(sw.f32_is_finite(sw.fresnel_schlick_scalar(nan, nan)), "fresnel nan safe")
+  t.assert(sw.f32_is_finite(sw.ndf_trowbridge_reitz(nan, nan)), "ndf nan safe")
+  t.assert(sw.f32_is_finite(sw.smith_g1_ggx(nan, nan)), "smith nan safe")
+end
+
+def test_persp_interp_and_bilinear_rgba32f() -> Void
+  # Perspective-correct interpolation with w0=1, w1=2, w2=4 and attr=(0, 1, 2).
+  pb_v0 = sw.make_persp_bary(1.0, 0.0, 0.0, 1.0, 2.0, 4.0)
+  pb_v1 = sw.make_persp_bary(0.0, 1.0, 0.0, 1.0, 2.0, 4.0)
+  pb_v2 = sw.make_persp_bary(0.0, 0.0, 1.0, 1.0, 2.0, 4.0)
+  t.assert(pb_v0.valid != 0 && pb_v1.valid != 0 && pb_v2.valid != 0, "vertex barys valid")
+  t.assert(sw.f32_abs(sw.persp_interp_f32(pb_v0, 0.0, 1.0, 2.0) - 0.0) < 0.0001, "interp v0 exact")
+  t.assert(sw.f32_abs(sw.persp_interp_f32(pb_v1, 0.0, 1.0, 2.0) - 1.0) < 0.0001, "interp v1 exact")
+  t.assert(sw.f32_abs(sw.persp_interp_f32(pb_v2, 0.0, 1.0, 2.0) - 2.0) < 0.0001, "interp v2 exact")
+
+  # Edge midpoint between v0 (w=1, a=0) and v2 (w=4, a=2):
+  # (0.5*0*1 + 0.5*2*0.25) / (0.5*1 + 0.5*0.25) = 0.25 / 0.625 = 0.4 (NOT affine 1.0).
+  pb_edge = sw.make_persp_bary(0.5, 0.0, 0.5, 1.0, 2.0, 4.0)
+  t.assert(sw.f32_abs(sw.persp_interp_f32(pb_edge, 0.0, 1.0, 2.0) - 0.4) < 0.0001, "interp edge persp")
+
+  # Triangle center (b = 1/3 each):
+  # (0*1 + 1*0.5 + 2*0.25) / (1 + 0.5 + 0.25) = 1.0 / 1.75 = 4/7.
+  pb_ctr = sw.make_persp_bary(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 2.0, 4.0)
+  t.assert(sw.f32_abs(sw.persp_interp_f32(pb_ctr, 0.0, 1.0, 2.0) - (4.0 / 7.0)) < 0.0001, "interp center persp")
+
+  # Invalid w rejected cleanly.
+  pb_bad = sw.make_persp_bary(0.5, 0.5, 0.0, 0.0, 1.0, 1.0)
+  t.assert(pb_bad.valid == 0 && sw.persp_interp_f32(pb_bad, 1.0, 2.0, 3.0) == 0.0, "interp invalid w zero")
+
+  # 2x2 RGBA32F texture:
+  # (0,0)=(1,0,0,1) (1,0)=(0,2,0,1)
+  # (0,1)=(0,0,3,1) (1,1)=(4,4,4,0)
+  tex = StaticArray[F32, 16].zero()
+  tex[0] = 1.0
+  tex[3] = 1.0
+  tex[5] = 2.0
+  tex[7] = 1.0
+  tex[10] = 3.0
+  tex[11] = 1.0
+  tex[12] = 4.0
+  tex[13] = 4.0
+  tex[14] = 4.0
+
+  # Midpoint exactness (HDR preserved).
+  mid = sw.sample_bilinear_rgba32f(&tex[0], 16, 2, 2, 0.5, 0.5, sw.wrap_clamp())
+  t.assert(sw.f32_abs(mid.x - 1.25) < 0.0001, "bilinear mid r")
+  t.assert(sw.f32_abs(mid.y - 1.50) < 0.0001, "bilinear mid g")
+  t.assert(sw.f32_abs(mid.z - 1.75) < 0.0001, "bilinear mid b")
+  t.assert(sw.f32_abs(mid.w - 0.75) < 0.0001, "bilinear mid a")
+
+  # Clamp mode beyond [0, 1].
+  cl_lo = sw.sample_bilinear_rgba32f(&tex[0], 16, 2, 2, -0.5, -0.5, sw.wrap_clamp())
+  t.assert(sw.f32_abs(cl_lo.x - 1.0) < 0.0001 && cl_lo.y == 0.0 && cl_lo.z == 0.0, "clamp low")
+  cl_hi = sw.sample_bilinear_rgba32f(&tex[0], 16, 2, 2, 1.5, 1.5, sw.wrap_clamp())
+  t.assert(sw.f32_abs(cl_hi.x - 4.0) < 0.0001 && cl_hi.w == 0.0, "clamp high")
+
+  # Repeat mode wraps into [0, 1).
+  rep = sw.sample_bilinear_rgba32f(&tex[0], 16, 2, 2, 1.5, -0.5, sw.wrap_repeat())
+  t.assert(sw.f32_abs(rep.x - 1.25) < 0.0001 && sw.f32_abs(rep.z - 1.75) < 0.0001, "repeat wrap")
+
+  # Mirror mode reflects odd periods: u=1.25 -> 0.75, v=0.0 -> 0.75*c10 + 0.25*c00.
+  mir = sw.sample_bilinear_rgba32f(&tex[0], 16, 2, 2, 1.25, 0.0, sw.wrap_mirror())
+  t.assert(sw.f32_abs(mir.x - 0.25) < 0.0001 && sw.f32_abs(mir.y - 1.5) < 0.0001, "mirror wrap")
+end
+
+def test_sw_4buf_and_legacy_2buf_dispatch() -> Void
+  # out[i] = buf1[i] * buf2[i] + buf3[i]
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 8, 1, 0, 128)
+  b.set_workgroup(4, 1, 1)
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 2, 0)
+  b.emit(ir.ir_load_buf_f, 3, 0, 0, 0, 3, 0)
+  b.emit(ir.ir_fma_f, 4, 1, 2, 3, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 4, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  cs_buf = StaticArray[U8, 1024].zero()
+  cslen = b.finalize(cs_buf.as_slice, nil)
+  t.assert(cslen > 64, "4buf cs len")
+
+  out_b = StaticArray[U8, 16].zero()
+  in_a = StaticArray[U8, 16].zero()
+  in_b = StaticArray[U8, 16].zero()
+  in_c = StaticArray[U8, 16].zero()
+  i: Usize = 0
+  while i < 4
+    fi = (i + 1).to_f32
+    binary.put_u32_le(in_a.as_slice, i * 4, abi.pack_f32(fi))
+    binary.put_u32_le(in_b.as_slice, i * 4, abi.pack_f32(fi * 2.0))
+    binary.put_u32_le(in_c.as_slice, i * 4, abi.pack_f32(10.0))
+    i += 1
+  end
+
+  table = abi.CorbelResourceTable.zero()
+  b0 = table.register_buf(2, 16, abi.corbel_usage_storage)
+  b1 = table.register_buf(5, 16, abi.corbel_usage_storage)
+  b2 = table.register_buf(7, 16, abi.corbel_usage_storage)
+  b3 = table.register_buf(9, 16, abi.corbel_usage_storage)
+  cpipe = table.register_pipe(0, abi.corbel_pipe_compute, abi.corbel_blend_none, abi.corbel_cull_none, 0, 0)
+
+  tape_raw = StaticArray[U8, 1024].zero()
+  tw = abi.CorbelTapeWriter.zero()
+  t.assert(tw.init(tape_raw.as_slice, 8) == abi.corbel_ok, "4buf tw init")
+  t.assert(tw.push_bind_pipe(0, cpipe) == abi.corbel_ok, "4buf bind pipe")
+  t.assert(sw.push_dispatch_4buf(&tw, 0, 4, 1, 1, b0, b1.slot, b2.slot, b3.slot) == abi.corbel_ok, "push 4buf")
+  tlen = tw.finalize()
+  t.assert(tlen > 64, "4buf tape len")
+
+  dev = sw.SwDevice.zero()
+  dev.table = &table
+  dev.buf_ptrs[b0.slot.to_usize] = &out_b[0]
+  dev.buf_ptrs[b1.slot.to_usize] = &in_a[0]
+  dev.buf_ptrs[b2.slot.to_usize] = &in_b[0]
+  dev.buf_ptrs[b3.slot.to_usize] = &in_c[0]
+  dev.pipe_cs[0] = cs_buf.as_slice.slice(0, cslen.to_usize)
+
+  rep = abi.CorbelTapeReport.zero()
+  t.assert(sw.execute_corbel_tape_sw(tape_raw.as_slice.slice(0, tlen.to_usize), &dev, &rep) == abi.corbel_ok, "exec 4buf tape")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 0)) - 12.0) < 0.001, "4buf out[0] == 12")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 4)) - 18.0) < 0.001, "4buf out[1] == 18")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 8)) - 28.0) < 0.001, "4buf out[2] == 28")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 12)) - 42.0) < 0.001, "4buf out[3] == 42")
+
+  # Verify legacy 2-buffer encoding (flags=0, arg5=buf1.slot) still binds buf0 and buf1.
+  b2s = ir.CorbelIrBuilder.zero()
+  b2s.init(ir.ir_stage_compute, 8, 1, 0, 128)
+  b2s.set_workgroup(4, 1, 1)
+  b2s.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b2s.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 1, 0)
+  b2s.emit(ir.ir_store_buf_f, 0, 0, 1, 0, 0, 0)
+  b2s.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  cs2_buf = StaticArray[U8, 1024].zero()
+  cs2_len = b2s.finalize(cs2_buf.as_slice, nil)
+  dev.pipe_cs[0] = cs2_buf.as_slice.slice(0, cs2_len.to_usize)
+
+  tape2_raw = StaticArray[U8, 1024].zero()
+  tw2 = abi.CorbelTapeWriter.zero()
+  t.assert(tw2.init(tape2_raw.as_slice, 8) == abi.corbel_ok, "2buf tw init")
+  t.assert(tw2.push_bind_pipe(0, cpipe) == abi.corbel_ok, "2buf bind pipe")
+  t.assert(tw2.push_cmd(abi.CorbelCmd.new(abi.corbel_cmd_dispatch, 0, 0, 2, 4, 1, 1, b0.slot, b0.gen, b2.slot)) == abi.corbel_ok, "2buf cmd")
+  t2len = tw2.finalize()
+  t.assert(sw.execute_corbel_tape_sw(tape2_raw.as_slice.slice(0, t2len.to_usize), &dev, &rep) == abi.corbel_ok, "exec 2buf tape")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 0)) - 2.0) < 0.001, "2buf out[0] == 2")
+  t.assert(sw.f32_abs(abi.unpack_f32(binary.get_u32_le(out_b.as_slice, 12)) - 8.0) < 0.001, "2buf out[3] == 8")
+
+  # Invalid extra slot (>= 128 and != 0xFF) is rejected.
+  tape3_raw = StaticArray[U8, 1024].zero()
+  tw3 = abi.CorbelTapeWriter.zero()
+  t.assert(tw3.init(tape3_raw.as_slice, 8) == abi.corbel_ok, "bad tw init")
+  t.assert(tw3.push_bind_pipe(0, cpipe) == abi.corbel_ok, "bad bind pipe")
+  t.assert(sw.push_dispatch_4buf(&tw3, 0, 4, 1, 1, b0, 200, sw.dispatch_buf_unbound(), sw.dispatch_buf_unbound()) == abi.corbel_ok, "bad cmd")
+  t3len = tw3.finalize()
+  t.assert(sw.execute_corbel_tape_sw(tape3_raw.as_slice.slice(0, t3len.to_usize), &dev, &rep) == abi.corbel_err_bad_handle, "bad extra slot rejected")
+end

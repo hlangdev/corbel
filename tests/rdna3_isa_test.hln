@@ -15,6 +15,7 @@ def test_rdna3_encodings_match_llvm_mc() -> Void
   t.assert(isa.enc_s_nop(0) == 0xBF800000, "s_nop 0")
   t.assert(isa.enc_s_waitcnt_lgkm0() == 0xBF89FC07, "s_waitcnt lgkmcnt(0)")
   t.assert(isa.enc_s_waitcnt_vm0() == 0xBF8903F7, "s_waitcnt vmcnt(0)")
+  t.assert(isa.enc_s_waitcnt_vscnt0() == 0xBC7C0000, "s_waitcnt_vscnt null, 0")
   t.assert(isa.enc_s_sendmsg_dealloc_vgprs() == 0xBFB60003, "s_sendmsg dealloc_vgprs")
   t.assert(isa.enc_s_sub_u32(16, isa.src_sgpr(16), isa.imm_one) == 0x80908110, "s_sub_u32")
   t.assert(isa.enc_s_cmp_gt_u32(isa.src_sgpr(16), isa.imm_zero) == 0xBF088010, "s_cmp_gt_u32")
@@ -29,6 +30,7 @@ def test_rdna3_encodings_match_llvm_mc() -> Void
   t.assert(isa.enc_v_sqrt_f32(4, isa.src_vgpr(2)) == 0x7E086702, "v_sqrt_f32")
   t.assert(isa.enc_v_rsq_f32(4, isa.src_vgpr(2)) == 0x7E085D02, "v_rsq_f32")
   t.assert(isa.enc_v_floor_f32(4, isa.src_vgpr(2)) == 0x7E084902, "v_floor_f32")
+  t.assert(isa.enc_v_fract_f32(17, isa.src_vgpr(16)) == 0x7E224110, "v_fract_f32")
   t.assert(isa.enc_v_lshlrev_b32(1, isa.src_inline_u(2), 0) == 0x30020082, "v_lshlrev_b32")
   t.assert(isa.enc_v_mov_b32(0, isa.src_sgpr(10)) == 0x7E00020A, "v_mov_b32")
 
@@ -100,4 +102,98 @@ def test_pm4_allowlist_and_ir_lowering() -> Void
   t.assert(hv_gate.check_frame_budget(5000, 16, 4096) == abi.corbel_err_budget, "draws over budget")
   t.assert(hv_gate.check_frame_budget(10, 300, 4096) == abi.corbel_err_budget, "dispatches over budget")
   t.assert(hv_gate.check_frame_budget(10, 10, 20000) == abi.corbel_err_budget, "vram over budget")
+end
+
+def test_rdna3_hardening_and_edge_cases() -> Void
+  # Verify s_load_b64 / s_load_b32 reject misaligned registers and out-of-range offsets.
+  words = StaticArray[U32, 16].zero()
+  em = isa.Rdna3Emitter.new(&words[0], 16, 0)
+  t.assert(em.s_load_b64(5, 0, 0) == abi.corbel_err_invalid_arg, "odd sdst rejected")
+  t.assert(em.s_load_b64(4, 1, 0) == abi.corbel_err_invalid_arg, "odd sbase rejected")
+  t.assert(em.s_load_b64(4, 0, 0x01000000) == abi.corbel_err_invalid_arg, "off24 overflow rejected")
+  t.assert(em.s_load_b32(12, 1, 0) == abi.corbel_err_invalid_arg, "b32 odd sbase rejected")
+  t.assert(em.s_load_b32(12, 0, 0x01000000) == abi.corbel_err_invalid_arg, "b32 off24 overflow rejected")
+
+  # Lower nested loops (depth 0..3), buf slots 0..3, load_const_u_hi, fract_f, and push param.
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 16, 1, 0, 512)
+  b.set_workgroup(32, 1, 1)
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_u, 1, 0, 0, 0, 0, 0x5678)
+  b.emit(ir.ir_load_const_u_hi, 1, 0, 0, 0, 0, 0x1234)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 3, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_buf_f, 4, 0, 0, 0, 2, 0)
+  b.emit(ir.ir_load_buf_f, 5, 0, 0, 0, 3, 0)
+  b.emit(ir.ir_load_param_f, 6, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_fract_f, 7, 2, 0, 0, 0, 0)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 2)
+  b.emit(ir.ir_add_f, 7, 7, 6, 0, 0, 0)
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 7, 0, 3, 0)
+  b.emit(ir.ir_store_buf_u, 0, 0, 1, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  mod_bytes = StaticArray[U8, 4096].zero()
+  mlen = b.finalize(mod_bytes.as_slice, nil).to_usize
+  code = StaticArray[U32, 256].zero()
+  code_len: U32 = 0
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen), &code[0], 256, &code_len) == abi.corbel_ok, "nested + u_hi + fract ok")
+  t.assert(code_len > 30 && code[code_len.to_usize - 2] == 0xBFB60003 && code[code_len.to_usize - 1] == 0xBFB00000, "dealloc + endpgm")
+
+  # Verify s_waitcnt_vscnt null, 0 is emitted after global_store_b32 and v_lshrrev_b32 carry shift is emitted.
+  saw_vscnt = false
+  saw_carry_shift = false
+  ci: U32 = 0
+  while ci < code_len
+    if code[ci.to_usize] == 0xBC7C0000
+      saw_vscnt = true
+    end
+    if code[ci.to_usize] == isa.enc_v_lshrrev_b32(5, isa.src_inline_u(30), 16)
+      saw_carry_shift = true
+    end
+    ci += 1
+  end
+  t.assert(saw_vscnt, "s_waitcnt_vscnt emitted after store")
+  t.assert(saw_carry_shift, "64-bit buffer offset carry shift emitted")
+
+  # Exact-fit cap succeeds; cap-1, cap-2, and cap=0 fail closed instead of dropping s_endpgm.
+  exact = StaticArray[U32, 256].zero()
+  exact_len: U32 = 0
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen), &exact[0], code_len, &exact_len) == abi.corbel_ok && exact_len == code_len, "exact-fit cap ok")
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen), &exact[0], code_len - 1, &exact_len) == abi.corbel_err_full, "cap-1 rejected")
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen), &exact[0], code_len - 2, &exact_len) == abi.corbel_err_full, "cap-2 rejected")
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, mlen), &exact[0], 0, &exact_len) == abi.corbel_err_invalid_arg, "cap=0 rejected")
+
+  # Buffer slot 4 is valid in generic CBIR but rejected by RDNA 3's 4-buffer kernarg ABI.
+  b_s4 = ir.CorbelIrBuilder.zero()
+  b_s4.init(ir.ir_stage_compute, 8, 1, 0, 64)
+  b_s4.set_workgroup(1, 1, 1)
+  b_s4.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b_s4.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 4, 0)
+  b_s4.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_s4 = b_s4.finalize(mod_bytes.as_slice, nil).to_usize
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, l_s4), &code[0], 256, &code_len) == ir.ir_err_bad_slot, "rdna3 buf slot 4 rejected")
+
+  # thread_id.y (input slot 1) is rejected until TGID_Y/WORKITEM_ID_Y is enabled.
+  b_iny = ir.CorbelIrBuilder.zero()
+  b_iny.init(ir.ir_stage_compute, 8, 2, 0, 64)
+  b_iny.set_workgroup(1, 1, 1)
+  b_iny.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 1)
+  b_iny.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_iny = b_iny.finalize(mod_bytes.as_slice, nil).to_usize
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, l_iny), &code[0], 256, &code_len) == ir.ir_err_bad_slot, "rdna3 input slot 1 rejected")
+
+  # Non-compute stage rejected.
+  b_frag = ir.CorbelIrBuilder.zero()
+  b_frag.init(ir.ir_stage_fragment, 8, 0, 0, 64)
+  b_frag.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_frag = b_frag.finalize(mod_bytes.as_slice, nil).to_usize
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, l_frag), &code[0], 256, &code_len) == ir.ir_err_bad_stage, "fragment rejected")
 end

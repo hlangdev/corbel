@@ -302,3 +302,569 @@ struct CorbelIrBuilder
     (body_len + ir_seal_bytes).to_i64
   end
 end
+
+const cf_none: U8 = 0
+const cf_f32: U8 = 1
+const cf_u32: U8 = 2
+
+@[nogc]
+def ir_f32_is_finite(v: F32) -> Bool
+  (abi.pack_f32(v) & 0x7F800000) != 0x7F800000
+end
+
+@[nogc]
+priv def ir_fold_find_or_add_const(
+  src_module: Slice[U8],
+  orig_c_off: Usize,
+  orig_count: U32,
+  extra_consts: Ptr[U32],
+  extra_count: Ptr[U32],
+  max_out_body: Usize,
+  out_base_body: Usize,
+  v: F32
+) -> I32
+  if !ir_f32_is_finite(v)
+    return -1
+  end
+  bits = abi.pack_f32(v)
+  i: U32 = 0
+  while i < orig_count
+    if binary.get_u32_le(src_module, orig_c_off + i.to_usize * 4) == bits
+      return i.to_i32
+    end
+    i += 1
+  end
+  ec = extra_count[0]
+  j: U32 = 0
+  while j < ec
+    if extra_consts[j.to_usize] == bits
+      return (orig_count + j).to_i32
+    end
+    j += 1
+  end
+  if ec >= 64 || orig_count + ec >= 65536
+    return -1
+  end
+  next_body = out_base_body + (ec.to_usize + 1) * 4
+  if next_body > max_out_body
+    return -1
+  end
+  idx = orig_count + ec
+  extra_consts[ec.to_usize] = bits
+  extra_count[0] = ec + 1
+  idx.to_i32
+end
+
+@[nogc]
+priv def ir_fold_clear_mask(const_kind: Ptr[U8], max_regs: U8, mask: U64) -> Void
+  r: U32 = 0
+  limit = max_regs.to_u32
+  while r < limit
+    if (mask & (1.to_u64 << r.to_u64)) != 0
+      const_kind[r.to_usize] = cf_none
+    end
+    r += 1
+  end
+end
+
+@[nogc]
+priv def ir_fold_prescan_loop_kills(src_module: Slice[U8], start_idx: U32, insn_count: U32, max_regs: U8, out_mask: Ptr[U64]) -> I32
+  depth: U32 = 1
+  mask: U64 = 0
+  j = start_idx + 1
+  limit = max_regs.to_u64
+  while j < insn_count && depth > 0
+    ins = ir_read_insn(src_module, 32 + j.to_usize * 8)
+    op = ins.op
+    if op == ir_loop_begin
+      depth += 1
+    elsif op == ir_loop_end
+      depth -= 1
+    elsif op == ir_end
+      return ir_err_bad_loop
+    elsif op == ir_sample_tex
+      k: U32 = 0
+      while k < 4
+        r = ins.dst.to_u64 + k.to_u64
+        if r < limit && r < 64
+          mask = mask | (1.to_u64 << r)
+        end
+        k += 1
+      end
+    elsif op != ir_nop && op != ir_store_out_f && op != ir_store_buf_f && op != ir_store_buf_u && op != ir_discard
+      r = ins.dst.to_u64
+      if r < limit && r < 64
+        mask = mask | (1.to_u64 << r)
+      end
+    end
+    j += 1
+  end
+  if depth != 0
+    return ir_err_bad_loop
+  end
+  out_mask[0] = mask
+  abi.corbel_ok
+end
+
+# Single-pass @[nogc] constant propagation and folding pass (Dragon Book Ch. 9 /
+# Cooper-Torczon Ch. 8). Rewrites pure arithmetic, comparison, bitwise, min/max,
+# clamp, abs, neg, floor, fract, and constant-condition select ops into
+# ir_load_const_f / ir_load_const_u in-place (preserving instruction count and
+# loop fuel), deduplicates folded F32 constants, preserves all side-effect,
+# load, store, loop, and param ops, and re-seals the output with BLAKE3-256.
+@[nogc]
+def fold_corbel_ir_constants(
+  src_module: Slice[U8],
+  out_buf: Slice[U8],
+  out_len: Ptr[Usize]?,
+  out_folded: Ptr[U32]?
+) -> I32
+  if src_module.len < 32 + ir_seal_bytes
+    return ir_err_truncated
+  end
+  hdr = ir_read_header(src_module)
+  if hdr.magic != ir_magic
+    return ir_err_bad_magic
+  end
+  if hdr.version != ir_version
+    return ir_err_bad_version
+  end
+  if hdr.stage != ir_stage_vertex && hdr.stage != ir_stage_fragment && hdr.stage != ir_stage_compute
+    return ir_err_bad_stage
+  end
+  if hdr.max_regs == 0 || hdr.max_regs > ir_max_regs
+    return ir_err_bad_reg
+  end
+  if hdr.loop_fuel == 0 || hdr.loop_fuel > ir_max_fuel_cap
+    return ir_err_fuel_exceeded
+  end
+  body_len_u64: U64 = 32 + hdr.insn_count.to_u64 * 8 + hdr.const_count.to_u64 * 4
+  if body_len_u64 + ir_seal_bytes.to_u64 != src_module.len.to_u64
+    return ir_err_truncated
+  end
+  body_len = body_len_u64.to_usize
+  expected = StaticArray[U8, 32].zero()
+  k: Usize = 0
+  while k < 32
+    expected[k] = src_module[body_len + k]
+    k += 1
+  end
+  actual = blake3.hash(src_module.slice(0, body_len))
+  if !blake3.digests_equal(expected, actual)
+    return ir_err_bad_seal
+  end
+  if out_buf.len < body_len + ir_seal_bytes
+    return abi.corbel_err_full
+  end
+
+  orig_c_off = ir_const_offset(hdr)
+  ci: U32 = 0
+  while ci < hdr.const_count
+    bits = binary.get_u32_le(src_module, orig_c_off + ci.to_usize * 4)
+    if (bits & 0x7F800000) == 0x7F800000
+      return ir_err_bad_const
+    end
+    ci += 1
+  end
+
+  const_kind = StaticArray[U8, 64].zero()
+  const_f = StaticArray[F32, 64].zero()
+  const_u = StaticArray[U32, 64].zero()
+  loop_kill_stack = StaticArray[U64, 4].zero()
+  loop_depth: Usize = 0
+  extra_consts = StaticArray[U32, 64].zero()
+  extra_count: U32 = 0
+  max_out_body = out_buf.len - ir_seal_bytes
+  folded: U32 = 0
+  saw_end = false
+
+  i: U32 = 0
+  while i < hdr.insn_count
+    ins = ir_read_insn(src_module, 32 + i.to_usize * 8)
+    op = ins.op
+    d = ins.dst.to_usize
+    a = ins.a.to_usize
+    b = ins.b.to_usize
+    c = ins.c.to_usize
+    out_ins = ins
+
+    if op == ir_nop
+      # Preserve no-op.
+    elsif op == ir_load_const_f
+      if ins.imm16.to_u32 >= hdr.const_count
+        return ir_err_bad_const
+      end
+      if ins.dst >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      const_kind[d] = cf_f32
+      const_f[d] = ir_read_const_f32(src_module, hdr, ins.imm16)
+    elsif op == ir_load_const_u
+      if ins.dst >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      const_kind[d] = cf_u32
+      const_u[d] = ins.imm16.to_u32
+    elsif op == ir_load_const_u_hi
+      if ins.dst >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[d] == cf_u32
+        const_u[d] = (const_u[d] & 0xFFFF) | (ins.imm16.to_u32 << 16)
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_mov_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_f32
+        const_f[d] = const_f[a]
+        const_kind[d] = cf_f32
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_mov_u
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_u32
+        const_u[d] = const_u[a]
+        const_kind[d] = cf_u32
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_bitcast_f2u
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_f32
+        const_u[d] = abi.pack_f32(const_f[a])
+        const_kind[d] = cf_u32
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_bitcast_u2f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_u32
+        vf = abi.unpack_f32(const_u[a])
+        if ir_f32_is_finite(vf)
+          const_f[d] = vf
+          const_kind[d] = cf_f32
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_add_f || op == ir_sub_f || op == ir_mul_f || op == ir_div_f || op == ir_min_f || op == ir_max_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      can_fold = const_kind[a] == cf_f32 && const_kind[b] == cf_f32 && (op != ir_div_f || const_f[b] != 0.0)
+      if can_fold
+        va = const_f[a]
+        vb = const_f[b]
+        vr: F32 = 0.0
+        if op == ir_add_f
+          vr = va + vb
+        elsif op == ir_sub_f
+          vr = va - vb
+        elsif op == ir_mul_f
+          vr = va * vb
+        elsif op == ir_div_f
+          vr = va / vb
+        elsif op == ir_min_f
+          vr = va
+          if vb < va vr = vb end
+        else
+          vr = va
+          if vb > va vr = vb end
+        end
+        cidx = ir_fold_find_or_add_const(src_module, orig_c_off, hdr.const_count, &extra_consts[0], &extra_count, max_out_body, body_len, vr)
+        if cidx >= 0
+          out_ins = CorbelIrInsn.new(ir_load_const_f, ins.dst, 0, 0, 0, 0, cidx.to_u16)
+          const_kind[d] = cf_f32
+          const_f[d] = vr
+          folded += 1
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_fma_f || op == ir_clamp_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs || ins.c >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      can_fold = const_kind[a] == cf_f32 && const_kind[b] == cf_f32 && const_kind[c] == cf_f32 && (op != ir_clamp_f || const_f[b] <= const_f[c])
+      if can_fold
+        va = const_f[a]
+        vb = const_f[b]
+        vc = const_f[c]
+        vr: F32 = 0.0
+        if op == ir_fma_f
+          vr = va * vb + vc
+        else
+          vr = va
+          if vr < vb vr = vb end
+          if vr > vc vr = vc end
+        end
+        cidx = ir_fold_find_or_add_const(src_module, orig_c_off, hdr.const_count, &extra_consts[0], &extra_count, max_out_body, body_len, vr)
+        if cidx >= 0
+          out_ins = CorbelIrInsn.new(ir_load_const_f, ins.dst, 0, 0, 0, 0, cidx.to_u16)
+          const_kind[d] = cf_f32
+          const_f[d] = vr
+          folded += 1
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_abs_f || op == ir_neg_f || op == ir_floor_f || op == ir_fract_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      va = const_f[a]
+      in_i32_range = (op != ir_floor_f && op != ir_fract_f) || (va >= -2147483520.0 && va <= 2147483520.0)
+      if const_kind[a] == cf_f32 && in_i32_range
+        vr: F32 = 0.0
+        if op == ir_abs_f
+          vr = abi.unpack_f32(abi.pack_f32(va) & 0x7FFFFFFF)
+        elsif op == ir_neg_f
+          vr = abi.unpack_f32(abi.pack_f32(va) ^ 0x80000000)
+        else
+          fi = va.to_i32.to_f32
+          fl = fi
+          if fi > va fl = fi - 1.0 end
+          if op == ir_floor_f
+            vr = fl
+          else
+            vr = va - fl
+          end
+        end
+        cidx = ir_fold_find_or_add_const(src_module, orig_c_off, hdr.const_count, &extra_consts[0], &extra_count, max_out_body, body_len, vr)
+        if cidx >= 0
+          out_ins = CorbelIrInsn.new(ir_load_const_f, ins.dst, 0, 0, 0, 0, cidx.to_u16)
+          const_kind[d] = cf_f32
+          const_f[d] = vr
+          folded += 1
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_add_u || op == ir_sub_u || op == ir_mul_u || op == ir_and_u || op == ir_or_u || op == ir_xor_u || op == ir_shl_u || op == ir_shr_u
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_u32 && const_kind[b] == cf_u32
+        ua = const_u[a]
+        ub = const_u[b]
+        ur: U32 = 0
+        if op == ir_add_u
+          ur = ua + ub
+        elsif op == ir_sub_u
+          ur = ua - ub
+        elsif op == ir_mul_u
+          ur = ua * ub
+        elsif op == ir_and_u
+          ur = ua & ub
+        elsif op == ir_or_u
+          ur = ua | ub
+        elsif op == ir_xor_u
+          ur = ua ^ ub
+        elsif op == ir_shl_u
+          ur = ua << (ub & 31)
+        else
+          ur = ua >> (ub & 31)
+        end
+        const_kind[d] = cf_u32
+        const_u[d] = ur
+        if ur <= 0xFFFF
+          out_ins = CorbelIrInsn.new(ir_load_const_u, ins.dst, 0, 0, 0, 0, ur.to_u16)
+          folded += 1
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_cmp_lt_f || op == ir_cmp_le_f || op == ir_cmp_gt_f || op == ir_cmp_eq_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_f32 && const_kind[b] == cf_f32
+        va = const_f[a]
+        vb = const_f[b]
+        ur: U32 = 0
+        if op == ir_cmp_lt_f && va < vb ur = 1 end
+        if op == ir_cmp_le_f && va <= vb ur = 1 end
+        if op == ir_cmp_gt_f && va > vb ur = 1 end
+        if op == ir_cmp_eq_f && va == vb ur = 1 end
+        out_ins = CorbelIrInsn.new(ir_load_const_u, ins.dst, 0, 0, 0, 0, ur.to_u16)
+        const_kind[d] = cf_u32
+        const_u[d] = ur
+        folded += 1
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_cmp_lt_u || op == ir_cmp_eq_u
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[a] == cf_u32 && const_kind[b] == cf_u32
+        ua = const_u[a]
+        ub = const_u[b]
+        ur: U32 = 0
+        if op == ir_cmp_lt_u && ua < ub ur = 1 end
+        if op == ir_cmp_eq_u && ua == ub ur = 1 end
+        out_ins = CorbelIrInsn.new(ir_load_const_u, ins.dst, 0, 0, 0, 0, ur.to_u16)
+        const_kind[d] = cf_u32
+        const_u[d] = ur
+        folded += 1
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_select_f
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs || ins.c >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[c] == cf_u32
+        src_idx = b
+        if const_u[c] != 0 src_idx = a end
+        if const_kind[src_idx] == cf_f32
+          vr = const_f[src_idx]
+          cidx = ir_fold_find_or_add_const(src_module, orig_c_off, hdr.const_count, &extra_consts[0], &extra_count, max_out_body, body_len, vr)
+          if cidx >= 0
+            out_ins = CorbelIrInsn.new(ir_load_const_f, ins.dst, 0, 0, 0, 0, cidx.to_u16)
+            const_kind[d] = cf_f32
+            const_f[d] = vr
+            folded += 1
+          else
+            const_kind[d] = cf_none
+          end
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_select_u
+      if ins.dst >= hdr.max_regs || ins.a >= hdr.max_regs || ins.b >= hdr.max_regs || ins.c >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      if const_kind[c] == cf_u32
+        src_idx = b
+        if const_u[c] != 0 src_idx = a end
+        if const_kind[src_idx] == cf_u32
+          ur = const_u[src_idx]
+          const_kind[d] = cf_u32
+          const_u[d] = ur
+          if ur <= 0xFFFF
+            out_ins = CorbelIrInsn.new(ir_load_const_u, ins.dst, 0, 0, 0, 0, ur.to_u16)
+            folded += 1
+          end
+        else
+          const_kind[d] = cf_none
+        end
+      else
+        const_kind[d] = cf_none
+      end
+    elsif op == ir_sample_tex
+      if ins.dst.to_u32 + 4 > hdr.max_regs.to_u32
+        return ir_err_bad_reg
+      end
+      const_kind[d + 0] = cf_none
+      const_kind[d + 1] = cf_none
+      const_kind[d + 2] = cf_none
+      const_kind[d + 3] = cf_none
+    elsif op == ir_loop_begin
+      if loop_depth >= ir_max_loop_depth
+        return ir_err_bad_loop
+      end
+      kill_mask: U64 = 0
+      prc = ir_fold_prescan_loop_kills(src_module, i, hdr.insn_count, hdr.max_regs, &kill_mask)
+      if prc != abi.corbel_ok
+        return prc
+      end
+      ir_fold_clear_mask(&const_kind[0], hdr.max_regs, kill_mask)
+      loop_kill_stack[loop_depth] = kill_mask
+      loop_depth += 1
+    elsif op == ir_loop_end
+      if loop_depth == 0
+        return ir_err_bad_loop
+      end
+      loop_depth -= 1
+      ir_fold_clear_mask(&const_kind[0], hdr.max_regs, loop_kill_stack[loop_depth])
+    elsif op == ir_store_out_f || op == ir_store_buf_f || op == ir_store_buf_u || op == ir_discard
+      # Preserve side-effecting ops without clobbering dst register metadata.
+    elsif op == ir_end
+      if loop_depth != 0
+        return ir_err_bad_loop
+      end
+      if i + 1 != hdr.insn_count
+        return ir_err_bad_op
+      end
+      saw_end = true
+      ir_write_insn(out_buf, 32 + i.to_usize * 8, out_ins)
+      break
+    elsif op == ir_sqrt_f || op == ir_rsqrt_f || op == ir_f2u || op == ir_u2f || op == ir_load_in_f || op == ir_load_in_u || op == ir_load_buf_f || op == ir_load_buf_u || op == ir_load_param_f || op == ir_load_param_u
+      if ins.dst >= hdr.max_regs
+        return ir_err_bad_reg
+      end
+      const_kind[d] = cf_none
+    else
+      return ir_err_bad_op
+    end
+
+    ir_write_insn(out_buf, 32 + i.to_usize * 8, out_ins)
+    i += 1
+  end
+
+  if loop_depth != 0
+    return ir_err_bad_loop
+  end
+  if !saw_end
+    return ir_err_missing_end
+  end
+
+  out_hdr = hdr
+  out_hdr.const_count = hdr.const_count + extra_count
+  ir_write_header(out_buf, out_hdr)
+
+  if bitcast[Usize](out_buf.ptr) != bitcast[Usize](src_module.ptr)
+    m: Usize = 0
+    orig_c_bytes = hdr.const_count.to_usize * 4
+    while m < orig_c_bytes
+      out_buf[orig_c_off + m] = src_module[orig_c_off + m]
+      m += 1
+    end
+  end
+  e_off = orig_c_off + hdr.const_count.to_usize * 4
+  ej: U32 = 0
+  while ej < extra_count
+    binary.put_u32_le(out_buf, e_off + ej.to_usize * 4, extra_consts[ej.to_usize])
+    ej += 1
+  end
+
+  out_body_len = body_len + extra_count.to_usize * 4
+  if out_body_len + ir_seal_bytes > out_buf.len
+    return abi.corbel_err_full
+  end
+  digest = blake3.hash(out_buf.slice(0, out_body_len))
+  dk: Usize = 0
+  while dk < ir_seal_bytes
+    out_buf[out_body_len + dk] = digest[dk]
+    dk += 1
+  end
+  if out_len != nil
+    out_len[0] = out_body_len + ir_seal_bytes
+  end
+  if out_folded != nil
+    out_folded[0] = folded
+  end
+  abi.corbel_ok
+end

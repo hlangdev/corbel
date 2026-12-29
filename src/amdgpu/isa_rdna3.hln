@@ -12,6 +12,7 @@ const reg_vcc_lo: U32 = 0x6A
 const reg_exec_lo: U32 = 0x7E
 const imm_zero: U32 = 0x80
 const imm_one: U32 = 0x81
+const rdna3_max_buf_slots: U8 = 4
 
 @[nogc]
 def src_vgpr(v: U32) -> U32
@@ -51,6 +52,11 @@ end
 @[nogc]
 def enc_s_waitcnt_vm0() -> U32
   0xBF8903F7
+end
+
+@[nogc]
+def enc_s_waitcnt_vscnt0() -> U32
+  0xBC7C0000
 end
 
 @[nogc]
@@ -111,6 +117,11 @@ end
 @[nogc]
 def enc_v_floor_f32(vdst: U32, src0: U32) -> U32
   enc_vop1(0x24, vdst, src0)
+end
+
+@[nogc]
+def enc_v_fract_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x20, vdst, src0)
 end
 
 @[nogc]
@@ -221,6 +232,9 @@ struct Rdna3Emitter
 
   @[nogc]
   mut def s_load_b64(sdst: U32, sbase: U32, off24: U32) -> I32
+    if (sdst & 1) != 0 || sdst > 0x7E || (sbase & 1) != 0 || sbase > 0x7E || off24 > 0x00FFFFFF
+      return abi.corbel_err_invalid_arg
+    end
     w0: U32 = 0xF4040000 | ((sdst & 0x7F) << 6) | ((sbase >> 1) & 0x3F)
     w1: U32 = 0xF8000000 | (off24 & 0x00FFFFFF)
     self.emit2(w0, w1)
@@ -228,6 +242,9 @@ struct Rdna3Emitter
 
   @[nogc]
   mut def s_load_b32(sdst: U32, sbase: U32, off24: U32) -> I32
+    if sdst > 0x7F || (sbase & 1) != 0 || sbase > 0x7E || off24 > 0x00FFFFFF
+      return abi.corbel_err_invalid_arg
+    end
     w0: U32 = 0xF4000000 | ((sdst & 0x7F) << 6) | ((sbase >> 1) & 0x3F)
     w1: U32 = 0xF8000000 | (off24 & 0x00FFFFFF)
     self.emit2(w0, w1)
@@ -307,6 +324,9 @@ end
 #   s16..s19: structured loop counters (depth 0..3)
 @[nogc]
 def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32, out_len_dw: Ptr[U32]) -> I32
+  if !abi.ptr_is_nonnull[U32](out_words) || !abi.ptr_is_nonnull[U32](out_len_dw) || cap_dw == 0
+    return abi.corbel_err_invalid_arg
+  end
   rep = ir_verify.CorbelIrReport.zero()
   vrc = ir_verify.verify_corbel_ir(module, &rep)
   if vrc != abi.corbel_ok
@@ -317,16 +337,23 @@ def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32
   end
   hdr = ir.ir_read_header(module)
   em = Rdna3Emitter.new(out_words, cap_dw, 0)
+  rc = abi.corbel_ok
 
   # Preload buf0..buf3 64-bit pointers from kernarg descriptor table.
-  em.s_load_b64(4, 0, 0x00)
-  em.s_load_b64(6, 0, 0x08)
-  em.s_load_b64(8, 0, 0x10)
-  em.s_load_b64(10, 0, 0x18)
-  em.emit(enc_s_waitcnt_lgkm0())
+  rc = em.s_load_b64(4, 0, 0x00)
+  if rc != abi.corbel_ok return rc end
+  rc = em.s_load_b64(6, 0, 0x08)
+  if rc != abi.corbel_ok return rc end
+  rc = em.s_load_b64(8, 0, 0x10)
+  if rc != abi.corbel_ok return rc end
+  rc = em.s_load_b64(10, 0, 0x18)
+  if rc != abi.corbel_ok return rc end
+  rc = em.emit(enc_s_waitcnt_lgkm0())
+  if rc != abi.corbel_ok return rc end
 
   loop_start_dw = StaticArray[U32, 4].zero()
   loop_depth: Usize = 0
+  saw_end = false
 
   i: U32 = 0
   while i < hdr.insn_count
@@ -338,115 +365,194 @@ def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32
     vc: U32 = 16 + ins.c.to_u32
 
     if op == ir.ir_nop
-      em.emit(enc_s_nop(0))
+      rc = em.emit(enc_s_nop(0))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_load_in_u
-      em.emit(enc_v_mov_b32(vd, src_vgpr(0)))
+      if ins.imm16 != 0
+        return ir.ir_err_bad_slot
+      end
+      rc = em.emit(enc_v_mov_b32(vd, src_vgpr(0)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_mov_f || op == ir.ir_mov_u || op == ir.ir_bitcast_f2u || op == ir.ir_bitcast_u2f
-      em.emit(enc_v_mov_b32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_mov_b32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_load_const_f
       bits = abi.pack_f32(ir.ir_read_const_f32(module, hdr, ins.imm16))
-      em.emit2(enc_v_mov_b32(vd, 0xFF), bits)
+      rc = em.emit2(enc_v_mov_b32(vd, 0xFF), bits)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_load_const_u
-      em.emit2(enc_v_mov_b32(vd, 0xFF), ins.imm16.to_u32)
+      rc = em.emit2(enc_v_mov_b32(vd, 0xFF), ins.imm16.to_u32)
+      if rc != abi.corbel_ok return rc end
+    elsif op == ir.ir_load_const_u_hi
+      rc = em.emit2(enc_v_and_b32(vd, 0xFF, vd), 0x0000FFFF)
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit2(enc_v_or_b32(vd, 0xFF, vd), ins.imm16.to_u32 << 16)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_load_param_f || op == ir.ir_load_param_u
+      if ins.imm16 >= ir.ir_max_params
+        return ir.ir_err_bad_slot
+      end
       off = 0x20 + ins.imm16.to_u32 * 4
-      em.s_load_b32(12, 0, off)
-      em.emit(enc_s_waitcnt_lgkm0())
-      em.emit(enc_v_mov_b32(vd, src_sgpr(12)))
+      rc = em.s_load_b32(12, 0, off)
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_s_waitcnt_lgkm0())
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_mov_b32(vd, src_sgpr(12)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_add_f
-      em.emit(enc_v_add_f32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_add_f32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_sub_f
-      em.emit(enc_v_sub_f32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_sub_f32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_mul_f
-      em.emit(enc_v_mul_f32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_mul_f32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_div_f
-      em.emit(enc_v_rcp_f32(6, src_vgpr(vb)))
-      em.emit(enc_v_mul_f32(vd, src_vgpr(va), 6))
+      rc = em.emit(enc_v_rcp_f32(6, src_vgpr(vb)))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_mul_f32(vd, src_vgpr(va), 6))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_fma_f
-      em.v_fma_f32(vd, src_vgpr(va), src_vgpr(vb), src_vgpr(vc))
+      rc = em.v_fma_f32(vd, src_vgpr(va), src_vgpr(vb), src_vgpr(vc))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_min_f
-      em.emit(enc_v_min_f32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_min_f32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_max_f
-      em.emit(enc_v_max_f32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_max_f32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_clamp_f
-      em.emit(enc_v_max_f32(6, src_vgpr(va), vb))
-      em.emit(enc_v_min_f32(vd, src_vgpr(6), vc))
+      rc = em.emit(enc_v_max_f32(6, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_min_f32(vd, src_vgpr(6), vc))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_abs_f
-      em.emit2(enc_v_and_b32(vd, 0xFF, va), 0x7FFFFFFF)
+      rc = em.emit2(enc_v_and_b32(vd, 0xFF, va), 0x7FFFFFFF)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_neg_f
-      em.emit2(enc_v_xor_b32(vd, 0xFF, va), 0x80000000)
+      rc = em.emit2(enc_v_xor_b32(vd, 0xFF, va), 0x80000000)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_sqrt_f
-      em.emit(enc_v_sqrt_f32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_sqrt_f32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_rsqrt_f
-      em.emit(enc_v_rsq_f32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_rsq_f32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_floor_f
-      em.emit(enc_v_floor_f32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_floor_f32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
+    elsif op == ir.ir_fract_f
+      rc = em.emit(enc_v_floor_f32(6, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_sub_f32(vd, src_vgpr(va), 6))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_f2u
-      em.emit(enc_v_cvt_u32_f32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_cvt_u32_f32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_u2f
-      em.emit(enc_v_cvt_f32_u32(vd, src_vgpr(va)))
+      rc = em.emit(enc_v_cvt_f32_u32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_add_u
-      em.emit(enc_v_add_nc_u32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_add_nc_u32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_sub_u
-      em.emit(enc_v_sub_nc_u32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_sub_nc_u32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_mul_u
-      em.v_mul_lo_u32(vd, src_vgpr(va), src_vgpr(vb))
+      rc = em.v_mul_lo_u32(vd, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_and_u
-      em.emit(enc_v_and_b32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_and_b32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_or_u
-      em.emit(enc_v_or_b32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_or_b32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_xor_u
-      em.emit(enc_v_xor_b32(vd, src_vgpr(va), vb))
+      rc = em.emit(enc_v_xor_b32(vd, src_vgpr(va), vb))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_shl_u
-      em.emit(enc_v_lshlrev_b32(vd, src_vgpr(vb), va))
+      rc = em.emit(enc_v_lshlrev_b32(vd, src_vgpr(vb), va))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_shr_u
-      em.emit(enc_v_lshrrev_b32(vd, src_vgpr(vb), va))
+      rc = em.emit(enc_v_lshrrev_b32(vd, src_vgpr(vb), va))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_lt_f
-      em.v_cmp_e64(0x11, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x11, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_le_f
-      em.v_cmp_e64(0x13, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x13, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_gt_f
-      em.v_cmp_e64(0x14, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x14, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_eq_f
-      em.v_cmp_e64(0x12, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x12, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_lt_u
-      em.v_cmp_e64(0x49, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x49, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_cmp_eq_u
-      em.v_cmp_e64(0x4A, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
-      em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      rc = em.v_cmp_e64(0x4A, reg_vcc_lo, src_vgpr(va), src_vgpr(vb))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_cndmask_b32_e64(vd, imm_zero, imm_one, reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_select_f || op == ir.ir_select_u
-      em.v_cmp_e64(0x4D, reg_vcc_lo, src_vgpr(vc), imm_zero)
-      em.emit(enc_v_cndmask_b32(vd, src_vgpr(vb), va))
+      rc = em.v_cmp_e64(0x4D, reg_vcc_lo, src_vgpr(vc), imm_zero)
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_cndmask_b32(vd, src_vgpr(vb), va))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_load_buf_f || op == ir.ir_load_buf_u
-      if ins.flags >= 4
+      if ins.flags >= rdna3_max_buf_slots
         return ir.ir_err_bad_slot
       end
       sbase: U32 = 4 + ins.flags.to_u32 * 2
-      em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
-      em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(sbase), src_vgpr(4))
-      em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(sbase + 1), imm_zero, reg_vcc_lo)
-      em.global_load_b32(vd, 4)
-      em.emit(enc_s_waitcnt_vm0())
+      rc = em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_lshrrev_b32(5, src_inline_u(30), va))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(sbase), src_vgpr(4))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(sbase + 1), src_vgpr(5), reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
+      rc = em.global_load_b32(vd, 4)
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_s_waitcnt_vm0())
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_store_buf_f || op == ir.ir_store_buf_u
-      if ins.flags >= 4
+      if ins.flags >= rdna3_max_buf_slots
         return ir.ir_err_bad_slot
       end
       sbase: U32 = 4 + ins.flags.to_u32 * 2
-      em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
-      em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(sbase), src_vgpr(4))
-      em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(sbase + 1), imm_zero, reg_vcc_lo)
-      em.global_store_b32(4, vb)
+      rc = em.emit(enc_v_lshlrev_b32(4, src_inline_u(2), va))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_v_lshrrev_b32(5, src_inline_u(30), va))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_add_co_u32(4, reg_vcc_lo, src_sgpr(sbase), src_vgpr(4))
+      if rc != abi.corbel_ok return rc end
+      rc = em.v_add_co_ci_u32(5, reg_vcc_lo, src_sgpr(sbase + 1), src_vgpr(5), reg_vcc_lo)
+      if rc != abi.corbel_ok return rc end
+      rc = em.global_store_b32(4, vb)
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_s_waitcnt_vscnt0())
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_loop_begin
       if loop_depth >= 4
         return ir.ir_err_bad_loop
       end
       scnt: U32 = 16 + loop_depth.to_u32
-      em.emit2(enc_s_mov_b32(scnt, 0xFF), ins.imm16.to_u32)
+      rc = em.emit2(enc_s_mov_b32(scnt, 0xFF), ins.imm16.to_u32)
+      if rc != abi.corbel_ok return rc end
       loop_start_dw[loop_depth] = em.len_dw
       loop_depth += 1
     elsif op == ir.ir_loop_end
@@ -455,14 +561,23 @@ def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32
       end
       loop_depth -= 1
       scnt: U32 = 16 + loop_depth.to_u32
-      em.emit(enc_s_sub_u32(scnt, src_sgpr(scnt), imm_one))
-      em.emit(enc_s_cmp_gt_u32(src_sgpr(scnt), imm_zero))
+      rc = em.emit(enc_s_sub_u32(scnt, src_sgpr(scnt), imm_one))
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_s_cmp_gt_u32(src_sgpr(scnt), imm_zero))
+      if rc != abi.corbel_ok return rc end
       # Relative branch offset is measured in dwords from PC after the branch insn.
       rel_i32 = loop_start_dw[loop_depth].to_i32 - (em.len_dw.to_i32 + 1)
-      em.emit(enc_s_cbranch_scc1(rel_i32.to_u32 & 0xFFFF))
+      if rel_i32 < -32768 || rel_i32 > 32767
+        return ir.ir_err_bad_loop
+      end
+      rc = em.emit(enc_s_cbranch_scc1(rel_i32.to_u32 & 0xFFFF))
+      if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_end
-      em.emit(enc_s_sendmsg_dealloc_vgprs())
-      em.emit(enc_s_endpgm())
+      rc = em.emit(enc_s_sendmsg_dealloc_vgprs())
+      if rc != abi.corbel_ok return rc end
+      rc = em.emit(enc_s_endpgm())
+      if rc != abi.corbel_ok return rc end
+      saw_end = true
       break
     else
       return ir.ir_err_bad_op
@@ -473,7 +588,10 @@ def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32
   if loop_depth != 0
     return ir.ir_err_bad_loop
   end
-  if em.len_dw >= cap_dw
+  if !saw_end
+    return ir.ir_err_missing_end
+  end
+  if em.len_dw == 0 || em.len_dw > cap_dw || out_words[em.len_dw.to_usize - 1] != enc_s_endpgm()
     return abi.corbel_err_full
   end
   out_len_dw[0] = em.len_dw

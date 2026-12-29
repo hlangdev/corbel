@@ -5,6 +5,7 @@
 # Enforces BLAKE3-256 seal integrity, register initialization and type safety,
 # slot bounds, stage permissions, balanced loops, and finite execution fuel.
 
+import "std/binary" as binary
 import "blake3" as blake3
 import "abi" as abi
 import "ir" as ir
@@ -68,6 +69,12 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
   if hdr.stage == ir.ir_stage_compute && (hdr.workgroup_x == 0 || hdr.workgroup_y == 0 || hdr.workgroup_z == 0)
     return ir.ir_err_bad_stage
   end
+  if hdr.input_count.to_u16 > ir.ir_max_stage_io || hdr.output_count.to_u16 > ir.ir_max_stage_io
+    return ir.ir_err_bad_slot
+  end
+  if hdr.const_count > 65536
+    return ir.ir_err_bad_const
+  end
 
   body_len_u64: U64 = 32 + hdr.insn_count.to_u64 * 8 + hdr.const_count.to_u64 * 4
   if body_len_u64 + ir.ir_seal_bytes.to_u64 != module.len.to_u64
@@ -83,6 +90,17 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
   actual = blake3.hash(module.slice(0, body_len))
   if !blake3.digests_equal(expected, actual)
     return ir.ir_err_bad_seal
+  end
+
+  # Reject NaN and +/-Inf literals in the constant pool.
+  c_off = ir.ir_const_offset(hdr)
+  ci: U32 = 0
+  while ci < hdr.const_count
+    cbits = binary.get_u32_le(module, c_off + ci.to_usize * 4)
+    if (cbits & 0x7F800000) == 0x7F800000
+      return ir.ir_err_bad_const
+    end
+    ci += 1
   end
 
   reg_kind = StaticArray[U8, 64].zero()
@@ -211,6 +229,7 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
       if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
       reg_kind[ins.dst.to_usize] = rk_u32
     elsif op == ir.ir_store_out_f
+      if hdr.stage == ir.ir_stage_compute return ir.ir_err_stage_disallowed end
       if ins.imm16 >= hdr.output_count.to_u16 || ins.imm16 >= ir.ir_max_stage_io
         return ir.ir_err_bad_slot
       end
@@ -294,6 +313,9 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
     elsif op == ir.ir_end
       if loop_depth != 0
         return ir.ir_err_bad_loop
+      end
+      if i + 1 != hdr.insn_count
+        return ir.ir_err_bad_op
       end
       saw_end = true
       break
