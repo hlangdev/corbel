@@ -23,4 +23,6 @@ jobs:
       - name: Run unit tests
         run: make test
       - name: Build read-only amdgpu probe
-        run: hlc --backend c -O2 --no-gc -I src tools/amdgpu_probe.hln -o build/corbel-amdgpu-probe
+        run: |
+          mkdir -p build
+          hlc --backend c -O2 --no-gc -I src tools/amdgpu_probe.hln -o build/corbel-amdgpu-probe

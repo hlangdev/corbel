@@ -11,6 +11,7 @@ All notable changes to Corbel are documented in this file.
 - Added `rdna3_max_buf_slots`, `enc_s_waitcnt_vscnt0`, and `enc_v_fract_f32` in `src/amdgpu/isa_rdna3.hln`.
 
 ### Fixed
+- Fixed `.github/workflows/ci.yml` to create `build/` before linking `build/corbel-amdgpu-probe`.
 - Fixed `.github/workflows/ci.yml` HTTP 403 by downloading `h-0.5.4-linux-x86_64.tar.gz` directly from GitHub Releases with SHA-256 verification.
 - Hardened `src/ir_verify.hln` to check stage IO and constant-pool counts, reject non-finite IEEE 754 constants (`NaN`, `±Inf`), disallow `ir_store_out_f` in compute shaders, and reject trailing instructions after `ir_end`.
 - Fixed `src/amdgpu/isa_rdna3.hln` to propagate `em.emit*` return errors (preventing truncated output without `s_endpgm`), fix 64-bit buffer-index carry overflow (`va >> 30`), emit `s_waitcnt_vscnt null, 0` after `global_store_b32`, implement `ir_load_const_u_hi` and `ir_fract_f` lowering, and validate `s_load_b32`/`s_load_b64` alignment, `off24`, `ir_load_in_u` slot, `ir_max_params`, `rdna3_max_buf_slots`, and loop branch offsets (58/58 encodings cross-checked against `llvm-mc-19` and `llvm-mc-22`).
