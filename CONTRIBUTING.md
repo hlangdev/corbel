@@ -14,11 +14,13 @@ make probe-amdgpu
 
 `make test` runs the H test suite. `make hv-verify` runs the sandboxed HV verifier (`tools/corbel_verify.hlv`, `--policy=strict`) and compiles the `HVGM` frame-budget policy (`tools/corbel_guest_gate.hlv`). `make probe-amdgpu` is read-only by default; pass `--submit` to submit a PM4 `NOP` + `COPY_DATA` test into a fresh GTT buffer.
 
-## Clean-room & licensing
+## Prior art & licensing
 
 All contributions to **Corbel** (`hlangdev/corbel`) are submitted under the [BSD 3-Clause License](LICENSE). By opening a pull request, you confirm your changes are original work (or properly attributed permissive-licensed code) that you have the right to submit under the BSD 3-Clause License.
 
-Keep changes strictly OSI-permissive and clean-room. Do not add actively patented graphics, shader, compression, upscaling, or driver techniques, and do not use vendor trademarks in public API names. Document the prior-art or clean-room basis of non-trivial algorithms in [DESIGN.md](DESIGN.md) or [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Do not modify system Vulkan, Mesa, or kernel driver configurations.
+Keep dependencies strictly OSI-permissive (Apache-2.0, MIT, BSD-2/3-Clause, ISC, Zlib, Unlicense). Do not include GPL, AGPL, proprietary, or non-commercial code.
+
+Keep changes original. Do not add actively patented graphics, shader, compression, upscaling, or driver techniques, and do not use vendor trademarks in public API names. Document the prior-art or first-principles basis of non-trivial algorithms in [DESIGN.md](DESIGN.md) or [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Do not modify system Vulkan, Mesa, or kernel driver configurations.
 
 ## Pull requests
 
