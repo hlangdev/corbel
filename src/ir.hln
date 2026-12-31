@@ -76,6 +76,11 @@ const ir_loop_begin: U8 = 50
 const ir_loop_end: U8 = 51
 const ir_discard: U8 = 52
 const ir_end: U8 = 53
+const ir_exp2_f: U8 = 54
+const ir_log2_f: U8 = 55
+const ir_sample_hdr: U8 = 56
+const ir_load_hdr_i: U8 = 57
+const ir_store_hdr_i: U8 = 58
 
 const ir_err_bad_magic: I32 = -101
 const ir_err_bad_version: I32 = -102
@@ -201,9 +206,9 @@ def ir_read_const_f32(module: Slice[U8], hdr: CorbelIrHeader, idx: U16) -> F32
 end
 
 struct CorbelIrBuilder
-  insns: StaticArray[CorbelIrInsn, 512]
+  insns: StaticArray[CorbelIrInsn, 1024]
   insn_count: U32
-  consts: StaticArray[F32, 64]
+  consts: StaticArray[F32, 128]
   const_count: U32
   stage: U16
   max_regs: U8
@@ -237,7 +242,7 @@ struct CorbelIrBuilder
 
   @[nogc]
   mut def add_const_f32(v: F32) -> I32
-    if @const_count >= 64
+    if @const_count >= 128
       return -1
     end
     idx = @const_count.to_i32
@@ -248,7 +253,7 @@ struct CorbelIrBuilder
 
   @[nogc]
   mut def emit(op: U8, dst: U8, a: U8, b: U8, c: U8, flags: U8, imm16: U16) -> I32
-    if @insn_count >= 512
+    if @insn_count >= 1024
       return abi.corbel_err_full
     end
     @insns[@insn_count.to_usize] = CorbelIrInsn.new(op, dst, a, b, c, flags, imm16)
@@ -382,7 +387,7 @@ priv def ir_fold_prescan_loop_kills(src_module: Slice[U8], start_idx: U32, insn_
       depth -= 1
     elsif op == ir_end
       return ir_err_bad_loop
-    elsif op == ir_sample_tex
+    elsif op == ir_sample_tex || op == ir_sample_hdr || op == ir_load_hdr_i
       k: U32 = 0
       while k < 4
         r = ins.dst.to_u64 + k.to_u64
@@ -391,7 +396,7 @@ priv def ir_fold_prescan_loop_kills(src_module: Slice[U8], start_idx: U32, insn_
         end
         k += 1
       end
-    elsif op != ir_nop && op != ir_store_out_f && op != ir_store_buf_f && op != ir_store_buf_u && op != ir_discard
+    elsif op != ir_nop && op != ir_store_out_f && op != ir_store_buf_f && op != ir_store_buf_u && op != ir_store_hdr_i && op != ir_discard
       r = ins.dst.to_u64
       if r < limit && r < 64
         mask = mask | (1.to_u64 << r)
@@ -773,7 +778,7 @@ def fold_corbel_ir_constants(
       else
         const_kind[d] = cf_none
       end
-    elsif op == ir_sample_tex
+    elsif op == ir_sample_tex || op == ir_sample_hdr || op == ir_load_hdr_i
       if ins.dst.to_u32 + 4 > hdr.max_regs.to_u32
         return ir_err_bad_reg
       end
@@ -799,7 +804,7 @@ def fold_corbel_ir_constants(
       end
       loop_depth -= 1
       ir_fold_clear_mask(&const_kind[0], hdr.max_regs, loop_kill_stack[loop_depth])
-    elsif op == ir_store_out_f || op == ir_store_buf_f || op == ir_store_buf_u || op == ir_discard
+    elsif op == ir_store_out_f || op == ir_store_buf_f || op == ir_store_buf_u || op == ir_store_hdr_i || op == ir_discard
       # Preserve side-effecting ops without clobbering dst register metadata.
     elsif op == ir_end
       if loop_depth != 0
@@ -811,7 +816,7 @@ def fold_corbel_ir_constants(
       saw_end = true
       ir_write_insn(out_buf, 32 + i.to_usize * 8, out_ins)
       break
-    elsif op == ir_sqrt_f || op == ir_rsqrt_f || op == ir_f2u || op == ir_u2f || op == ir_load_in_f || op == ir_load_in_u || op == ir_load_buf_f || op == ir_load_buf_u || op == ir_load_param_f || op == ir_load_param_u
+    elsif op == ir_sqrt_f || op == ir_rsqrt_f || op == ir_exp2_f || op == ir_log2_f || op == ir_f2u || op == ir_u2f || op == ir_load_in_f || op == ir_load_in_u || op == ir_load_buf_f || op == ir_load_buf_u || op == ir_load_param_f || op == ir_load_param_u
       if ins.dst >= hdr.max_regs
         return ir_err_bad_reg
       end

@@ -125,6 +125,16 @@ def enc_v_fract_f32(vdst: U32, src0: U32) -> U32
 end
 
 @[nogc]
+def enc_v_exp_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x25, vdst, src0)
+end
+
+@[nogc]
+def enc_v_log_f32(vdst: U32, src0: U32) -> U32
+  enc_vop1(0x27, vdst, src0)
+end
+
+@[nogc]
 def enc_v_rcp_f32(vdst: U32, src0: U32) -> U32
   enc_vop1(0x2A, vdst, src0)
 end
@@ -446,6 +456,12 @@ def lower_corbel_ir_to_rdna3(module: Slice[U8], out_words: Ptr[U32], cap_dw: U32
       rc = em.emit(enc_v_floor_f32(6, src_vgpr(va)))
       if rc != abi.corbel_ok return rc end
       rc = em.emit(enc_v_sub_f32(vd, src_vgpr(va), 6))
+      if rc != abi.corbel_ok return rc end
+    elsif op == ir.ir_exp2_f
+      rc = em.emit(enc_v_exp_f32(vd, src_vgpr(va)))
+      if rc != abi.corbel_ok return rc end
+    elsif op == ir.ir_log2_f
+      rc = em.emit(enc_v_log_f32(vd, src_vgpr(va)))
       if rc != abi.corbel_ok return rc end
     elsif op == ir.ir_f2u
       rc = em.emit(enc_v_cvt_u32_f32(vd, src_vgpr(va)))

@@ -331,3 +331,84 @@ def test_corbel_ir_constant_folding() -> Void
   src_buf[35] = src_buf[35] ^ 1
   t.assert(ir.fold_corbel_ir_constants(src_buf.as_slice.slice(0, slen), out_buf.as_slice, nil, nil) == ir.ir_err_bad_seal, "tampered seal rejected")
 end
+
+def test_corbel_ir_hdr_image_and_exp_log_verify() -> Void
+  mod_buf = StaticArray[U8, 4096].zero()
+  out_buf = StaticArray[U8, 4096].zero()
+  rep = ir_verify.CorbelIrReport.zero()
+
+  # Valid compute kernel using load_hdr_i, sample_hdr, exp2_f, log2_f, and store_hdr_i.
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 16, 2, 0, 256)
+  b.set_workgroup(8, 8, 1)
+  c_half = b.add_const_f32(0.5).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, c_half)
+  b.emit(ir.ir_load_hdr_i, 4, 0, 1, 0, 0, 0)
+  b.emit(ir.ir_sample_hdr, 8, 2, 2, 0, 1, 0)
+  b.emit(ir.ir_exp2_f, 12, 4, 0, 0, 0, 0)
+  b.emit(ir.ir_log2_f, 13, 12, 0, 0, 0, 0)
+  b.emit(ir.ir_store_hdr_i, 0, 0, 1, 8, 2, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  mlen = b.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, mlen), &rep) == abi.corbel_ok, "hdr image + exp2/log2 verifies")
+  t.assert(rep.tex_samples == 2 && rep.buf_writes == 1, "hdr sample/write counts")
+
+  # Constant folder preserves hdr/exp2/log2 ops and re-seals cleanly.
+  out_len: Usize = 0
+  folded: U32 = 0
+  t.assert(ir.fold_corbel_ir_constants(mod_buf.as_slice.slice(0, mlen), out_buf.as_slice, &out_len, &folded) == abi.corbel_ok, "fold hdr module ok")
+  t.assert(ir_verify.verify_corbel_ir(out_buf.as_slice.slice(0, out_len), &rep) == abi.corbel_ok, "folded hdr module verifies")
+
+  # Reject store_hdr_i in fragment stage.
+  bf = ir.CorbelIrBuilder.zero()
+  bf.init(ir.ir_stage_fragment, 8, 0, 0, 64)
+  c1 = bf.add_const_f32(1.0).to_u16
+  bf.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  bf.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, c1)
+  bf.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, c1)
+  bf.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, c1)
+  bf.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, c1)
+  bf.emit(ir.ir_store_hdr_i, 0, 0, 0, 4, 0, 0)
+  bf.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  lf = bf.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, lf), &rep) == ir.ir_err_stage_disallowed, "store_hdr_i rejected in fragment")
+
+  # Reject store_hdr_i with uninitialized channel or c+4 overflow.
+  bu = ir.CorbelIrBuilder.zero()
+  bu.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  bu.set_workgroup(1, 1, 1)
+  cu = bu.add_const_f32(1.0).to_u16
+  bu.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  bu.emit(ir.ir_load_const_f, 1, 0, 0, 0, 0, cu)
+  bu.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, cu)
+  bu.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, cu)
+  bu.emit(ir.ir_store_hdr_i, 0, 0, 0, 1, 0, 0)
+  bu.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  lu = bu.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, lu), &rep) == ir.ir_err_uninit_reg, "store_hdr_i uninit r4 rejected")
+
+  bo = ir.CorbelIrBuilder.zero()
+  bo.init(ir.ir_stage_compute, 8, 0, 0, 64)
+  bo.set_workgroup(1, 1, 1)
+  bo.emit(ir.ir_load_const_u, 0, 0, 0, 0, 0, 0)
+  bo.emit(ir.ir_load_hdr_i, 5, 0, 0, 0, 0, 0)
+  bo.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  lo = bo.finalize(mod_buf.as_slice, nil).to_usize
+  t.assert(ir_verify.verify_corbel_ir(mod_buf.as_slice.slice(0, lo), &rep) == ir.ir_err_bad_reg, "load_hdr_i dst+4 overflow rejected")
+
+  # Verify >512 insns capacity in CorbelIrBuilder (up to 1024).
+  bb = ir.CorbelIrBuilder.zero()
+  bb.init(ir.ir_stage_compute, 4, 0, 0, 2048)
+  bb.set_workgroup(1, 1, 1)
+  n: U32 = 0
+  while n < 600
+    t.assert(bb.emit(ir.ir_nop, 0, 0, 0, 0, 0, 0) == abi.corbel_ok, "emit >512 ok")
+    n += 1
+  end
+  bb.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  big_buf = StaticArray[U8, 8192].zero()
+  lb = bb.finalize(big_buf.as_slice, nil).to_usize
+  t.assert(lb > 4800 && ir_verify.verify_corbel_ir(big_buf.as_slice.slice(0, lb), &rep) == abi.corbel_ok, "601-insn module verifies")
+end

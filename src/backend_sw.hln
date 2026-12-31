@@ -552,9 +552,17 @@ struct SwBufBinding
   byte_len: Usize
 end
 
+struct SwHdrImage2D
+  width: U32
+  height: U32
+  data: Ptr[F32]
+  float_count: Usize
+end
+
 struct SwExecEnv
   bufs: StaticArray[SwBufBinding, 16]
   texs: StaticArray[SwTexture2D, 8]
+  hdr_texs: StaticArray[SwHdrImage2D, 8]
   params_f: StaticArray[F32, 32]
   params_u: StaticArray[U32, 32]
 end
@@ -661,6 +669,12 @@ def exec_corbel_ir(module: Slice[U8], env: Ptr[SwExecEnv], ctx: Ptr[SwIrContext]
       pc += 1
     elsif op == ir.ir_fract_f
       regs_f[d] = f32_fract(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_exp2_f
+      regs_f[d] = f32_exp2(regs_f[a])
+      pc += 1
+    elsif op == ir.ir_log2_f
+      regs_f[d] = f32_log2(regs_f[a])
       pc += 1
     elsif op == ir.ir_add_u
       regs_u[d] = regs_u[a] + regs_u[b]
@@ -794,6 +808,49 @@ def exec_corbel_ir(module: Slice[U8], env: Ptr[SwExecEnv], ctx: Ptr[SwIrContext]
       regs_f[d + 1] = col.y
       regs_f[d + 2] = col.z
       regs_f[d + 3] = col.w
+      pc += 1
+    elsif op == ir.ir_sample_hdr
+      img = env.hdr_texs[ins.flags.to_usize]
+      wrap_m = (ins.imm16 & 3).to_u8
+      is_nearest = (ins.imm16 & 0x100) != 0
+      col = SwVec4.new(0.0, 0.0, 0.0, 1.0)
+      if is_nearest
+        if abi.ptr_is_nonnull[F32](img.data) && img.width > 0 && img.height > 0
+          cu = wrap_coord(regs_f[a], wrap_m)
+          cv = wrap_coord(regs_f[b], wrap_m)
+          ix = (cu * (img.width.to_f32 - 1.0) + 0.5).to_i32
+          iy = (cv * (img.height.to_f32 - 1.0) + 0.5).to_i32
+          col = fetch_rgba32f_clamped(img.data, img.float_count, img.width, img.height, ix, iy)
+        end
+      else
+        col = sample_bilinear_rgba32f(img.data, img.float_count, img.width, img.height, regs_f[a], regs_f[b], wrap_m)
+      end
+      regs_f[d + 0] = col.x
+      regs_f[d + 1] = col.y
+      regs_f[d + 2] = col.z
+      regs_f[d + 3] = col.w
+      pc += 1
+    elsif op == ir.ir_load_hdr_i
+      img = env.hdr_texs[ins.flags.to_usize]
+      col = fetch_rgba32f_clamped(img.data, img.float_count, img.width, img.height, regs_u[a].to_i32, regs_u[b].to_i32)
+      regs_f[d + 0] = col.x
+      regs_f[d + 1] = col.y
+      regs_f[d + 2] = col.z
+      regs_f[d + 3] = col.w
+      pc += 1
+    elsif op == ir.ir_store_hdr_i
+      img = env.hdr_texs[ins.flags.to_usize]
+      ix = regs_u[a]
+      iy = regs_u[b]
+      if abi.ptr_is_nonnull[F32](img.data) && ix < img.width && iy < img.height
+        off = (iy.to_usize * img.width.to_usize + ix.to_usize) * 4
+        if off + 4 <= img.float_count
+          img.data[off + 0] = regs_f[c + 0]
+          img.data[off + 1] = regs_f[c + 1]
+          img.data[off + 2] = regs_f[c + 2]
+          img.data[off + 3] = regs_f[c + 3]
+        end
+      end
       pc += 1
     elsif op == ir.ir_loop_begin
       loop_start_pc[loop_depth] = pc + 1

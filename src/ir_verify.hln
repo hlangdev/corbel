@@ -162,7 +162,7 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
       if rc != 0 return rc end
       if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
       reg_kind[ins.dst.to_usize] = rk_f32
-    elsif op == ir.ir_abs_f || op == ir.ir_neg_f || op == ir.ir_sqrt_f || op == ir.ir_rsqrt_f || op == ir.ir_floor_f || op == ir.ir_fract_f
+    elsif op == ir.ir_abs_f || op == ir.ir_neg_f || op == ir.ir_sqrt_f || op == ir.ir_rsqrt_f || op == ir.ir_floor_f || op == ir.ir_fract_f || op == ir.ir_exp2_f || op == ir.ir_log2_f
       rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
       if rc != 0 return rc end
       if !check_reg_idx(ins.dst, hdr.max_regs) return ir.ir_err_bad_reg end
@@ -273,7 +273,7 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
       rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
       if rc != 0 return rc end
       buf_writes += 1
-    elsif op == ir.ir_sample_tex
+    elsif op == ir.ir_sample_tex || op == ir.ir_sample_hdr
       if ins.flags >= ir.ir_max_tex_slots return ir.ir_err_bad_slot end
       rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_f32)
       if rc != 0 return rc end
@@ -287,6 +287,39 @@ def verify_corbel_ir(module: Slice[U8], out_report: Ptr[CorbelIrReport]?) -> I32
       reg_kind[ins.dst.to_usize + 2] = rk_f32
       reg_kind[ins.dst.to_usize + 3] = rk_f32
       tex_samples += 1
+    elsif op == ir.ir_load_hdr_i
+      if ins.flags >= ir.ir_max_tex_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if ins.dst.to_u32 + 4 > hdr.max_regs.to_u32
+        return ir.ir_err_bad_reg
+      end
+      reg_kind[ins.dst.to_usize + 0] = rk_f32
+      reg_kind[ins.dst.to_usize + 1] = rk_f32
+      reg_kind[ins.dst.to_usize + 2] = rk_f32
+      reg_kind[ins.dst.to_usize + 3] = rk_f32
+      tex_samples += 1
+    elsif op == ir.ir_store_hdr_i
+      if hdr.stage != ir.ir_stage_compute return ir.ir_err_stage_disallowed end
+      if ins.flags >= ir.ir_max_tex_slots return ir.ir_err_bad_slot end
+      rc = check_reg_type(&reg_kind[0], ins.a, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.b, hdr.max_regs, rk_u32)
+      if rc != 0 return rc end
+      if ins.c.to_u32 + 4 > hdr.max_regs.to_u32
+        return ir.ir_err_bad_reg
+      end
+      rc = check_reg_type(&reg_kind[0], ins.c + 0, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c + 1, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c + 2, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      rc = check_reg_type(&reg_kind[0], ins.c + 3, hdr.max_regs, rk_f32)
+      if rc != 0 return rc end
+      buf_writes += 1
     elsif op == ir.ir_loop_begin
       if ins.imm16 == 0 || loop_depth >= ir.ir_max_loop_depth
         return ir.ir_err_bad_loop

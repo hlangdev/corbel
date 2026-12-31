@@ -196,4 +196,28 @@ def test_rdna3_hardening_and_edge_cases() -> Void
   b_frag.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
   l_frag = b_frag.finalize(mod_bytes.as_slice, nil).to_usize
   t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, l_frag), &code[0], 256, &code_len) == ir.ir_err_bad_stage, "fragment rejected")
+
+  # Verified gfx1100 v_exp_f32 and v_log_f32 encodings (llvm-mc-19 -mcpu=gfx1100).
+  t.assert(isa.enc_v_exp_f32(16, isa.src_vgpr(17)) == 0x7E204B11, "v_exp_f32 v16, v17")
+  t.assert(isa.enc_v_log_f32(16, isa.src_vgpr(17)) == 0x7E204F11, "v_log_f32 v16, v17")
+  b_el = ir.CorbelIrBuilder.zero()
+  b_el.init(ir.ir_stage_compute, 8, 1, 0, 64)
+  b_el.set_workgroup(8, 8, 1)
+  c_two = b_el.add_const_f32(2.0).to_u16
+  b_el.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b_el.emit(ir.ir_load_const_f, 1, 0, 0, 0, 0, c_two)
+  b_el.emit(ir.ir_exp2_f, 0, 1, 0, 0, 0, 0)
+  b_el.emit(ir.ir_log2_f, 0, 1, 0, 0, 0, 0)
+  b_el.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+  l_el = b_el.finalize(mod_bytes.as_slice, nil).to_usize
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_bytes.as_slice.slice(0, l_el), &code[0], 256, &code_len) == abi.corbel_ok, "exp2/log2 lower ok")
+  saw_exp = false
+  saw_log = false
+  ei: U32 = 0
+  while ei < code_len
+    if code[ei.to_usize] == isa.enc_v_exp_f32(16, isa.src_vgpr(17)) saw_exp = true end
+    if code[ei.to_usize] == isa.enc_v_log_f32(16, isa.src_vgpr(17)) saw_log = true end
+    ei += 1
+  end
+  t.assert(saw_exp && saw_log, "exp2 and log2 gfx1100 words emitted")
 end

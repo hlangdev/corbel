@@ -338,3 +338,63 @@ def test_sw_4buf_and_legacy_2buf_dispatch() -> Void
   t3len = tw3.finalize()
   t.assert(sw.execute_corbel_tape_sw(tape3_raw.as_slice.slice(0, t3len.to_usize), &dev, &rep) == abi.corbel_err_bad_handle, "bad extra slot rejected")
 end
+
+def test_sw_hdr_image_ops_and_exp_log() -> Void
+  # 2x2 RGBA32F source image:
+  # (0,0)=(1, 2, 0, 1)  (1,0)=(5, 4, 0, 1)
+  # (0,1)=(3, 6, 0, 1)  (1,1)=(7, 8, 0, 1)
+  src = StaticArray[F32, 16].zero()
+  src[0] = 1.0
+  src[1] = 2.0
+  src[3] = 1.0
+  src[4] = 5.0
+  src[5] = 4.0
+  src[7] = 1.0
+  src[8] = 3.0
+  src[9] = 6.0
+  src[11] = 1.0
+  src[12] = 7.0
+  src[13] = 8.0
+  src[15] = 1.0
+  dst = StaticArray[F32, 16].zero()
+
+  # Kernel tests signed -1 edge clamp on load_hdr_i, bilinear sample_hdr at (0.5, 0.5),
+  # exp2(2)=4, log2(8)=3, and store_hdr_i (plus out-of-bounds store at ix=99 skipped safely).
+  b = ir.CorbelIrBuilder.zero()
+  b.init(ir.ir_stage_compute, 24, 2, 0, 256)
+  b.set_workgroup(2, 2, 1)
+  c_half = b.add_const_f32(0.5).to_u16
+  c_two = b.add_const_f32(2.0).to_u16
+  c_eight = b.add_const_f32(8.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)         # ix
+  b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)         # iy
+  b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  b.emit(ir.ir_sub_u, 3, 0, 2, 0, 0, 0)             # ix - 1 (wraps to -1 when ix == 0)
+  b.emit(ir.ir_load_hdr_i, 4, 3, 1, 0, 0, 0)        # left-clamped fetch -> r4..r7
+  b.emit(ir.ir_load_const_f, 8, 0, 0, 0, 0, c_half)
+  b.emit(ir.ir_sample_hdr, 12, 8, 8, 0, 0, 0)       # bilinear center -> r12..r15
+  b.emit(ir.ir_load_const_f, 9, 0, 0, 0, 0, c_two)
+  b.emit(ir.ir_load_const_f, 10, 0, 0, 0, 0, c_eight)
+  b.emit(ir.ir_exp2_f, 14, 9, 0, 0, 0, 0)           # r14 = 4.0
+  b.emit(ir.ir_log2_f, 15, 10, 0, 0, 0, 0)          # r15 = 3.0
+  b.emit(ir.ir_mov_f, 13, 4, 0, 0, 0, 0)            # r13 = left-clamped R
+  b.emit(ir.ir_store_hdr_i, 0, 0, 1, 12, 1, 0)      # dst(ix, iy) = (bilin_r, left_r, 4.0, 3.0)
+  b.emit(ir.ir_load_const_u, 16, 0, 0, 0, 0, 99)
+  b.emit(ir.ir_store_hdr_i, 0, 16, 1, 12, 1, 0)     # OOB store ignored safely
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+
+  mod_buf = StaticArray[U8, 2048].zero()
+  mlen = b.finalize(mod_buf.as_slice, nil).to_usize
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(2, 2, &src[0], 16)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(2, 2, &dst[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env, 2, 2, 1) == abi.corbel_ok, "hdr 2d dispatch ok")
+  # (0,0): bilin_r = (1+5+3+7)/4 = 4.0, left_r = clamp(-1,0)=1.0, exp2(2)=4.0, log2(8)=3.0
+  t.assert(sw.f32_abs(dst[0] - 4.0) < 0.001, "bilin center r == 4.0")
+  t.assert(sw.f32_abs(dst[1] - 1.0) < 0.001, "signed -1 clamp r == 1.0")
+  t.assert(sw.f32_abs(dst[2] - 4.0) < 0.001, "exp2(2) == 4.0")
+  t.assert(sw.f32_abs(dst[3] - 3.0) < 0.001, "log2(8) == 3.0")
+  # (1,0): left_r fetches (0,0) = 1.0; (1,1): left_r fetches (0,1) = 3.0
+  t.assert(sw.f32_abs(dst[5] - 1.0) < 0.001, "(1,0) left neighbor == 1.0")
+  t.assert(sw.f32_abs(dst[13] - 3.0) < 0.001, "(1,1) left neighbor == 3.0")
+end
