@@ -2,6 +2,8 @@
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-green.svg)](LICENSE)
 
+> **Experimental:** Corbel is early, experimental software. APIs, bytecode layouts, and GPU backends are still evolving and should not be treated as production-ready.
+
 Graphics and compute API written in `@[nogc]` **H**. Includes a fixed-size command tape (`CRBL`), a checked shader bytecode (`Corbel IR`), a software rasterizer (`corbel-sw`), and a Linux `amdgpu` RDNA 3 (`gfx1100`) backend (`corbel-amdgpu`).
 
 Corbel does not link against `libvulkan`, `libGL`, `libdrm`, `glslc`, or Mesa. On Linux it opens `/dev/dri/renderD128` directly as a regular unprivileged DRM client and leaves installed drivers and Vulkan ICD configs alone.
