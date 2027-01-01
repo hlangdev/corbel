@@ -24,6 +24,8 @@ Keep changes original. Do not add actively patented graphics, shader, compressio
 
 ## Pull requests
 
+All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
+
 Say what changed and which of those commands you ran. Keep the change to the files that task needs. Do not add personal names, home paths, or machine names. Email addresses are okay if you are comfortable with having them in the repo forever (otherwise use a noreply address).
 
 Commit messages should say why the change was made, in a sentence or two.
