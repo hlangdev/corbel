@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
-# Clean-room RDNA 3 (gfx1100) wave32 instruction encoder and Corbel IR compute
+# Independent RDNA 3 (gfx1100) wave32 instruction encoder and Corbel IR compute
 # lowering pass. Instruction bit layouts verified against llvm-mc-19 -mcpu=gfx1100.
 
 import "abi" as abi

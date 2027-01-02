@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # GFX11 (RDNA 3 / gfx1100) PM4 Type-3 packet builder with an explicit opcode
 # and register allowlist checked prior to DRM_IOCTL_AMDGPU_CS submission.

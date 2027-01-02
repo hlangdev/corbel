@@ -1,12 +1,12 @@
-# Corbel Clean-Room Design & Prior-Art Basis
+# Corbel Design & Prior-Art Basis
 
 Corbel is designed from first principles to avoid actively patented graphics, shader, compression, upscaling, frame-generation, and vendor driver techniques. No proprietary SDK headers, driver source, or patented algorithms are copied, ported, or derived from.
 
-Notice: Engineering clean-room design minimizes IP exposure, but does not constitute legal advice or a formal Freedom-to-Operate guarantee without review by patent counsel.
+Notice: Independent design reduces IP exposure, but does not constitute legal advice or a formal Freedom-to-Operate guarantee without review by patent counsel.
 
-## Subsystem Prior-Art & Clean-Room Record
+## Subsystem Prior-Art & Design Record
 
-| Subsystem | Basis / Novel Clean-Room Method | Explicitly Avoided |
+| Subsystem | Basis / Original Method | Explicitly Avoided |
 | :--- | :--- | :--- |
 | **Command tape (`CRBL`)** | Original flat immutable fixed-size command stream verified in one O(N) pass with generation-checked handles and BLAKE3 framing. | Vulkan render-pass/subpass/descriptor-set graphs, OpenGL global state machines, vendor descriptor-heap layouts. |
 | **Slot addressing** | Flat `(slot_id: U32, gen: U32)` handle table with byte-bounded `(offset, len)` slices checked prior to execution. | Multi-tier descriptor pools and proprietary bindless descriptor-heap layouts. |
