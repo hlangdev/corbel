@@ -8,7 +8,7 @@ Corbel is licensed under the BSD 3-Clause License (see LICENSE).
      and Zooko Wilcox-O'Hearn (2020).
    - Reference specification / license: CC0 1.0 Universal / Apache-2.0.
    - Implementation in src/blake3.hln is pure H written by The H Project Contributors
-     (reused from hlangdev/hv-lang runtime/hv_blake3.hln under Apache-2.0 /
+     (reused from hlangdev/HV runtime/hv_blake3.hln under Apache-2.0 /
      BSD-3-Clause).
 
 2. Linux Kernel amdgpu UAPI ABI Definitions

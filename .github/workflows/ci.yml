@@ -15,7 +15,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local"
           curl -fsSL -o "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" \
-            https://github.com/hlangdev/h-lang/releases/download/v0.5.4/h-0.5.4-linux-x86_64.tar.gz
+            https://github.com/hlangdev/H/releases/download/v0.5.4/h-0.5.4-linux-x86_64.tar.gz
           echo "167e9da86cec164e488a349bacd5e802d50d399d3ff68a5eec799a2cf5c2e9d0  $RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz" -C "$HOME/.local" --strip-components=1
           rm -f "$RUNNER_TEMP/h-0.5.4-linux-x86_64.tar.gz"
